@@ -11,12 +11,14 @@ const KEYS: Record<string, string[]> = {
   support: [
     "support-threads", "support-thread", "support-summary", "support-stale",
     "support-handoff", "support-agents", "support-message-search", "my-threads", "shifts", "cabinet",
+    "payments-manual-pending",
   ],
   // Reading a thread changes counters only — never the message history.
   "support-unread": ["support-summary", "support-threads"],
   finance: [
     "fin-summary", "fin-ops", "fin-payouts", "fin-rev", "fin-staff", "my-finance",
     "payroll", "payroll-reviews", "leaderboard", "cabinet",
+    "payments-manual-pending",
   ],
   staff: ["me", "staff", "roles", "invites", "audit", "audit-actions"],
 };

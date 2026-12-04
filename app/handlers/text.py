@@ -7,6 +7,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app import repositories as repo
 from app.db.models import Cover, User, UserCover
 from app.handlers.article import process_article
+from app.handlers.ban import process_unban_receipt
+from app.handlers.payment import process_payment_receipt
 from app.handlers.personal import process_personal
 from app.services.client_media import collect_telegram_media
 from app.services.screens import show_menu
@@ -35,6 +37,14 @@ async def route_text(
     if state == UserState.AWAIT_PERSONAL.value:
         description = message.text or message.caption or "(без описания)"
         await process_personal(bot, session, user, uc, cover, description)
+        return
+
+    if state == UserState.AWAIT_PAYMENT_RECEIPT.value:
+        await process_payment_receipt(message, bot, session, user, uc, cover)
+        return
+
+    if state == UserState.AWAIT_UNBAN_RECEIPT.value:
+        await process_unban_receipt(message, bot, session, user, uc, cover)
         return
 
     if state == UserState.MENU.value and await get_open_conversation(session, user) is not None:

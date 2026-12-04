@@ -33,7 +33,7 @@ from app.db.models import (
 from app.keyboards import inline
 from app.services.avito import AvitoClient, AvitoProfileUnavailable, client_for_profile
 from app.services.notify import notify_undeliverable, resolve_reply_cover
-from app.services.robokassa import payment_link
+from app.services.payments.gateway import prepare_order_payment
 from app.services.support_transport import get_open_conversation
 from app.states import UserState
 from app.support import attachments as files
@@ -150,9 +150,22 @@ async def _deliver_avito(
         await _deliver_avito_file(avito, chat_id, event, attachment, text)
         return
     if event.kind == "invoice" and order is not None:
-        url = await payment_link(session, order)
-        if url is None:
+        instruction = await prepare_order_payment(session, order)
+        if instruction is None:
             body = texts.PAYMENT_UNAVAILABLE
+        elif instruction.mode == "manual":
+            description = f"{order.description}\n" if order.description else ""
+            body = re.sub(
+                r"\n{3,}",
+                "\n\n",
+                texts.AVITO_INVOICE_MANUAL.format(
+                    title=order.title or "Заказ",
+                    description=description,
+                    price=order.price or 0,
+                    requisites=instruction.requisites or "",
+                    instruction=instruction.instruction or "",
+                ),
+            )
         else:
             description = f"{order.description}\n" if order.description else ""
             body = texts.AVITO_INVOICE.format(
@@ -160,16 +173,32 @@ async def _deliver_avito(
                 description=description,
                 price=order.price or 0,
             )
-            body += f"\n\nСсылка на оплату: {url}"
+            body += f"\n\nСсылка на оплату: {instruction.url or ''}"
     elif event.kind == "ping" and order is not None:
         body = texts.AVITO_PING.format(
             order_id=order.id,
             title=order.title or "Заказ",
             status=texts.STATUS_LABELS.get(order.status, order.status),
         )
-        url = await payment_link(session, order) if order.status == "awaiting_payment" else None
-        if url:
-            body += f"\n\nСсылка на оплату: {url}"
+        instruction = await prepare_order_payment(session, order) if order.status == "awaiting_payment" else None
+        if instruction is not None:
+            if instruction.mode == "manual":
+                if instruction.requisites:
+                    body += f"\n\nРеквизиты для перевода:\n{instruction.requisites}"
+                if instruction.instruction:
+                    body += f"\n{instruction.instruction}"
+            elif instruction.url:
+                body += f"\n\nСсылка на оплату: {instruction.url}"
+    elif event.kind == "payment_rejected" and order is not None:
+        body = f"❌ Оплата по заказу #{order.id} не подтверждена."
+        reason = _plain(event.body or "").strip()
+        if reason:
+            body += f"\nПричина: {reason}"
+    elif event.kind == "unban_rejected":
+        body = "❌ Оплата штрафа не подтверждена."
+        reason = _plain(event.body or "").strip()
+        if reason:
+            body += f"\nПричина: {reason}"
     else:
         body = _plain(event.body)
     await avito.send_message(chat_id, body)
@@ -212,12 +241,33 @@ async def _deliver_telegram(
         await _deliver_telegram_file(bot, user, event, attachment)
         return
     if event.kind == "invoice" and order is not None:
-        url = await payment_link(session, order)
-        if url is None:
+        instruction = await prepare_order_payment(session, order)
+        if instruction is None:
             await bot.send_message(
                 user.id,
                 cover_text(cid, "PAYMENT_UNAVAILABLE"),
                 reply_markup=inline.back_to_menu(cid),
+            )
+            return
+        if instruction.mode == "manual":
+            body = re.sub(
+                r"\n{3,}",
+                "\n\n",
+                cover_text(
+                    cid,
+                    "PAYMENT_MANUAL",
+                    order_id=order.id,
+                    title=html.escape(order.title or ""),
+                    price=order.price,
+                    requisites=html.escape(instruction.requisites or ""),
+                    instruction=html.escape(instruction.instruction or ""),
+                ),
+            )
+            await bot.send_message(
+                user.id,
+                body,
+                parse_mode="HTML",
+                reply_markup=inline.manual_payment_actions(cid, order.id),
             )
             return
         description = f"{html.escape(order.description)}\n" if order.description else ""
@@ -232,7 +282,9 @@ async def _deliver_telegram(
             user.id,
             body,
             parse_mode="HTML",
-            reply_markup=inline.payment_actions(cid, url),
+            reply_markup=inline.payment_actions(
+                cid, instruction.url or "", check_order_id=order.id if instruction.provider == "tybee_pay" else None,
+            ),
         )
         return
     if event.kind == "approval" and order is not None:
@@ -242,6 +294,20 @@ async def _deliver_telegram(
             parse_mode="HTML",
             reply_markup=inline.open_dialog(cid, order.id),
         )
+        return
+    if event.kind == "payment_rejected" and order is not None:
+        body = cover_text(cid, "REJECTED_PAYMENT", order_id=order.id)
+        reason = (event.body or "").strip()
+        if reason:
+            body += f"\n\nПричина: {html.escape(reason)}"
+        await bot.send_message(user.id, body, parse_mode="HTML")
+        return
+    if event.kind == "unban_rejected":
+        body = "❌ Оплата штрафа не подтверждена."
+        reason = (event.body or "").strip()
+        if reason:
+            body += f"\n\nПричина: {html.escape(reason)}"
+        await bot.send_message(user.id, body, parse_mode="HTML")
         return
     if event.kind.startswith("status:") and order is not None:
         title = cover_status_title(cid, event.kind.split(":", 1)[1])
@@ -264,8 +330,18 @@ async def _deliver_telegram(
         )
         markup = None
         if order.status == "awaiting_payment":
-            url = await payment_link(session, order)
-            markup = inline.payment_reminder(cid, url)
+            instruction = await prepare_order_payment(session, order)
+            if instruction is not None and instruction.mode == "manual":
+                if instruction.requisites:
+                    text += f"\n\nРеквизиты для перевода:\n<code>{html.escape(instruction.requisites)}</code>"
+                if instruction.instruction:
+                    text += f"\n{html.escape(instruction.instruction)}"
+                markup = inline.manual_payment_reminder(cid, order.id)
+            else:
+                markup = inline.payment_reminder(
+                    cid, instruction.url if instruction else None,
+                    check_order_id=order.id if instruction and instruction.provider == "tybee_pay" else None,
+                )
         await bot.send_message(user.id, text, parse_mode="HTML", reply_markup=markup)
         return
     await bot.send_message(user.id, event.body, parse_mode="HTML")

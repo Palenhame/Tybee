@@ -12,15 +12,26 @@ from __future__ import annotations
 
 
 PAYMENT_UNAVAILABLE = (
-    "Оплата через Robokassa временно недоступна. Попробуйте позже."
+    "Онлайн-оплата временно недоступна. Попробуйте позже."
 )
 
 AVITO_INVOICE = (
     "🧾 ВАМ ВЫСТАВЛЕН СЧЁТ\n\n"
     "🛍 {title}\n"
     "{description}"
-    "💴 К оплате: <b>{price} ₽</b>\n\n"
-    "После оплаты через Robokassa подтверждение придёт автоматически."
+    "💴 К оплате: {price} ₽\n\n"
+    "После оплаты подтверждение придёт автоматически."
+)
+
+AVITO_INVOICE_MANUAL = (
+    "🧾 ВАМ ВЫСТАВЛЕН СЧЁТ\n\n"
+    "🛍 {title}\n"
+    "{description}"
+    "💴 К оплате: {price} ₽\n\n"
+    "Реквизиты для перевода:\n"
+    "{requisites}\n\n"
+    "{instruction}\n\n"
+    "После перевода отправьте скриншот или чек в этот чат Avito."
 )
 
 UNBANNED = (

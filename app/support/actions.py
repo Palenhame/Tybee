@@ -19,6 +19,7 @@ from app.db.models import (
     SupportThreadMessage,
     User,
 )
+from app.services.payments.tybee_pay import schedule_tybee_cancel
 from app.support.attachments import StoredFile
 from app.support.common import (
     DELIVERY,
@@ -218,6 +219,8 @@ async def change_order_status(
         raise SupportError("Заказ не найден", 404)
     check_transition(order.status, status, responsible=responsible, can_refund=can_refund)
     order.status = status
+    if status == "cancelled":
+        await schedule_tybee_cancel(session, order.id)
     if status == "refunded":
         order.refunded_at = now()
         order.refund_amount = order.paid_amount or 0

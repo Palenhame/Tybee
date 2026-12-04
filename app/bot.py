@@ -19,6 +19,7 @@ from app.middlewares import DbSessionMiddleware
 from app.services.avito import close_avito
 from app.services.broadcast_worker import broadcast_worker
 from app.services.outbox import outbox_worker
+from app.services.payments.tybee_pay import tybee_pay_worker
 from app.support.attachments import secure_storage
 
 logger = logging.getLogger(__name__)
@@ -72,14 +73,16 @@ async def run() -> None:
     supervisor_task = asyncio.create_task(supervisor.run(), name="covers-supervisor")
     outbox_task = asyncio.create_task(outbox_worker(), name="outbox")
     broadcast_task = asyncio.create_task(broadcast_worker(), name="broadcasts")
+    tybee_pay_task = asyncio.create_task(tybee_pay_worker(), name="tybee-pay")
     webhook_runner = await start_web_server()
     try:
         await supervisor_task
     finally:
         outbox_task.cancel()
         broadcast_task.cancel()
+        tybee_pay_task.cancel()
         supervisor_task.cancel()
-        for task in (outbox_task, broadcast_task, supervisor_task):
+        for task in (outbox_task, broadcast_task, tybee_pay_task, supervisor_task):
             with suppress(asyncio.CancelledError):
                 await task
         await supervisor.shutdown()

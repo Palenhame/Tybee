@@ -25,7 +25,7 @@ from app.covers import loader, spec
 from app.db.models import Cover, Order, UserCover
 
 logger = logging.getLogger(__name__)
-_UPGRADE_SECTIONS = ("statuses", "texts")
+_UPGRADE_SECTIONS = ("statuses", "texts", "buttons")
 
 
 class CoverError(Exception):

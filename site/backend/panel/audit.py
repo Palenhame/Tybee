@@ -30,11 +30,17 @@ _THREAD_TARGET = (
 _REPORTS = {"operations": "операции", "staff": "по сотрудникам", "revenue": "выручка"}
 
 
-def _kind(action: str) -> str | None:
+def _kind(action: str, target: str | None = None) -> str | None:
     if action.startswith(_STAFF_TARGET):
         return "staff"
     if action.startswith(_THREAD_TARGET):
         return "thread"
+    if action in ("payments.active", "payments.provider.update"):
+        return "payment_provider"
+    if action.startswith("payments.manual."):
+        if "unban" in action or (target and "unban" in target):
+            return "unban_payment"
+        return "order"
     for prefix, kind in (
         ("support.order.", "order"), ("broadcast.", "broadcast"), ("catalog.product.", "product"),
         ("catalog.box.", "box"), ("catalog.import", "file"), ("cover.", "cover"), ("avito.profile.", "avito"),
@@ -60,10 +66,11 @@ def _client(full_name: str | None, username: str | None) -> str:
 async def target_labels(session: AsyncSession, rows: list[AuditLog]) -> dict[int, str]:
     """audit row id -> readable "object" text, resolved with one query per object kind."""
     from app.db.models import AvitoProfile, Cover, MysteryBox, Order, Product, SupportThread, User
+    from app.services.payments.base import PROVIDER_LABELS
 
     want: dict[str, set] = {}
     for r in rows:
-        kind = _kind(r.action) if r.target else None
+        kind = _kind(r.action, r.target) if r.target else None
         if kind in ("staff", "thread", "order", "box"):
             if (n := _int(r.target)) is not None:
                 want.setdefault(kind, set()).add(n)
@@ -99,7 +106,7 @@ async def target_labels(session: AsyncSession, rows: list[AuditLog]) -> dict[int
         t, d = r.target, r.details or {}
         if not t:
             continue
-        kind, n = _kind(r.action), _int(t)
+        kind, n = _kind(r.action, t), _int(t)
         if kind == "staff":
             name = staff.get(n) or d.get("name")
             label = f"Сотрудник {name}" if name else f"Сотрудник (ID {t})"
@@ -128,6 +135,10 @@ async def target_labels(session: AsyncSession, rows: list[AuditLog]) -> dict[int
             label = f"Отчёт «{_REPORTS.get(t, t)}»"
         elif kind == "review":
             label = f"Отзыв #{t}"
+        elif kind == "unban_payment":
+            label = f"Штраф #{t}"
+        elif kind == "payment_provider":
+            label = f"Платёжная система «{PROVIDER_LABELS.get(t, t)}»"
         else:
             continue
         out[r.id] = label
