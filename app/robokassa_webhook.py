@@ -114,8 +114,7 @@ async def process_robokassa_result(params: dict[str, str]) -> web.Response:
             )
 
         if result.status in {"paid", "already_paid", "paid_after_cancel"}:
-            if result.status in {"paid", "paid_after_cancel"}:
-                await session.commit()
+            await session.commit()
             return web.Response(text=f"OK{target_id}")
         if result.status == "not_found":
             if result.order is None and result.unban_payment is None:

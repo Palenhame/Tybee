@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
+from hashlib import sha256
 from typing import Literal
 
 from sqlalchemy import select
@@ -13,6 +14,7 @@ from app.db.models import (
     Cover,
     Order,
     OrderStatus,
+    PaymentReference,
     RobokassaPayment,
     SupportOutbox,
     SupportThread,
@@ -46,6 +48,47 @@ def _support_external_id(provider: str, order_id: int) -> str:
     return f"payment:{provider}:{order_id}"
 
 
+async def remember_payment_reference(session: AsyncSession, target: Order | RobokassaPayment) -> None:
+    is_order = isinstance(target, Order)
+    provider = target.payment_provider if is_order else target.provider
+    external_id = target.external_payment_id if is_order else target.external_id
+    if not provider or provider == "tybee_pay" or not external_id:
+        return
+    if await session.get(PaymentReference, (provider, external_id)) is None:
+        session.add(PaymentReference(
+            provider=provider, external_id=external_id,
+            order_id=target.id if is_order else None,
+            unban_payment_id=None if is_order else target.id,
+        ))
+
+
+async def _record_duplicate_payment(
+    session: AsyncSession, target: Order | RobokassaPayment,
+    provider: str, external_id: str | None, amount: Decimal,
+) -> None:
+    is_order = isinstance(target, Order)
+    recorded_provider = target.payment_provider if is_order else target.provider
+    recorded_id = target.external_payment_id if is_order else target.external_id
+    if provider == "manual" or (recorded_provider is None and provider != "tybee_pay"):
+        return
+    if provider == recorded_provider and (provider == "robokassa" or external_id == recorded_id):
+        return
+    user = await session.get(User, target.user_id)
+    if user is None:
+        return
+    kind = "order" if is_order else "unban"
+    reference = sha256(f"{provider}:{kind}:{target.id}:{external_id or ''}".encode()).hexdigest()
+    invoice = f"заказу #{target.id}" if is_order else f"штрафу #{target.id}"
+    label = PROVIDER_LABELS.get(provider, provider)
+    payment_detail = f" Идентификатор платежа {external_id}." if external_id else ""
+    await queue_support_message(
+        session, user, f"Повторная оплата по {invoice} через {label} — {amount} ₽.{payment_detail} Проверьте возврат.",
+        kind="payment_after_cancel", order_id=target.id if is_order else None,
+        external_id=f"duplicate-payment:{reference}",
+        cover=await session.get(Cover, target.cover_id) if target.cover_id else None,
+    )
+
+
 async def handle_paid_after_cancel(
     session: AsyncSession,
     order: Order,
@@ -56,12 +99,12 @@ async def handle_paid_after_cancel(
     """Money arrived for a cancelled or rejected order: move it to refund_pending and notify support."""
     was_rejected = order.status == OrderStatus.REJECTED.value
     user = await session.get(User, order.user_id)
+    await remember_payment_reference(session, order)
     order.status = OrderStatus.REFUND_PENDING.value
     order.paid_at = datetime.now(timezone.utc)
     order.paid_amount = order.price
     order.payment_provider = provider
-    if external_id is not None:
-        order.external_payment_id = external_id
+    order.external_payment_id = external_id
     order.paid_staff_id = await session.scalar(
         select(SupportThread.assigned_to).where(SupportThread.user_id == order.user_id)
     )
@@ -109,8 +152,10 @@ async def finalize_order_payment(
     if order.price is None or amount != Decimal(order.price):
         return SettlementResult(status="amount_mismatch", order=order)
     if order.status == OrderStatus.APPROVED.value or order.status in _FULFILLMENT:
+        await _record_duplicate_payment(session, order, provider, external_id, amount)
         return SettlementResult(status="already_paid", order=order)
     if order.status in _REFUNDS and order.paid_at is not None:
+        await _record_duplicate_payment(session, order, provider, external_id, amount)
         return SettlementResult(status="already_paid", order=order)
     if order.status in {OrderStatus.CANCELLED.value, OrderStatus.REJECTED.value}:
         await handle_paid_after_cancel(
@@ -127,12 +172,12 @@ async def finalize_order_payment(
     if user is None:
         return SettlementResult(status="not_found", order=order)
 
+    await remember_payment_reference(session, order)
     order.status = OrderStatus.APPROVED.value
     order.paid_at = datetime.now(timezone.utc)
     order.paid_amount = order.price
     order.payment_provider = provider
-    if external_id is not None:
-        order.external_payment_id = external_id
+    order.external_payment_id = external_id
     if approved_by is not None:
         order.payment_approved_by = approved_by
     order.paid_staff_id = await session.scalar(
@@ -194,6 +239,7 @@ async def finalize_unban_payment(
     if amount != Decimal(payment.amount):
         return SettlementResult(status="amount_mismatch", unban_payment=payment)
     if payment.status == "paid":
+        await _record_duplicate_payment(session, payment, provider, external_id, amount)
         return SettlementResult(status="already_paid", unban_payment=payment)
     if payment.status not in {"pending", "review"}:
         return SettlementResult(status="invalid_state", unban_payment=payment)
@@ -202,11 +248,11 @@ async def finalize_unban_payment(
     if user is None:
         return SettlementResult(status="not_found", unban_payment=payment)
 
+    await remember_payment_reference(session, payment)
     payment.status = "paid"
     payment.processed_at = datetime.now(timezone.utc)
     payment.provider = provider
-    if external_id is not None:
-        payment.external_id = external_id
+    payment.external_id = external_id
     if approved_by is not None:
         payment.approved_by = approved_by
     user.is_banned = False
@@ -254,4 +300,9 @@ async def resolve_target_by_external_id(
     if unban_id is not None:
         return ("unban", int(unban_id))
 
+    reference = await session.get(PaymentReference, (provider, external_id))
+    if reference is not None:
+        if reference.order_id is not None:
+            return ("order", reference.order_id)
+        return ("unban", reference.unban_payment_id)
     return (None, None)

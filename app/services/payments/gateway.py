@@ -14,6 +14,7 @@ from app.services.payments.base import (
 )
 from app.services.payments.config import get_active_provider_name, load_provider_config
 from app.services.payments.providers import get_provider
+from app.services.payments.settlement import remember_payment_reference
 from app.services.payments.tybee_pay import prepare_tybee_pay
 from app.services.robokassa import create_unban_payment
 
@@ -98,7 +99,10 @@ async def prepare_order_payment(
     desc = description or order.title or f"Заказ #{order.id}"
 
     if provider == "manual":
+        await remember_payment_reference(session, order)
         order.payment_provider = "manual"
+        order.external_payment_id = None
+        order.payment_url = order.payment_url_created_at = None
         await session.flush()
         return await adapter.create_payment(
             invoice_id=order.id,
@@ -136,6 +140,7 @@ async def prepare_order_payment(
         logger.warning("Failed to create %s payment for order %s: %s", provider, order.id, exc)
         return None
 
+    await remember_payment_reference(session, order)
     order.payment_provider = provider
     order.external_payment_id = instruction.external_id
     order.payment_url = instruction.url
@@ -178,7 +183,10 @@ async def prepare_unban_payment(
             return None
 
     if provider == "manual":
+        await remember_payment_reference(session, payment)
         payment.provider = "manual"
+        payment.external_id = None
+        payment.payment_url = payment.payment_url_created_at = None
         await session.flush()
         instruction = await adapter.create_payment(
             invoice_id=payment.id,
@@ -220,6 +228,7 @@ async def prepare_unban_payment(
         logger.warning("Failed to create %s unban payment %s: %s", provider, payment.id, exc)
         return None
 
+    await remember_payment_reference(session, payment)
     payment.provider = provider
     payment.external_id = instruction.external_id
     payment.payment_url = instruction.url

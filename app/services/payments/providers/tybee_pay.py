@@ -3,6 +3,7 @@ from __future__ import annotations
 import hmac
 import json
 import re
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 from decimal import Decimal
@@ -30,7 +31,7 @@ _API = "https://tybee.ru/paylinks-api/v1"
 _PUBLIC_LINK = "https://tybee.ru/paylink/"
 _KEY = re.compile(r"typ_(?:test|live)_[A-Za-z0-9_-]+_[A-Za-z0-9_-]+")
 _CODE = re.compile(r"[A-Za-z0-9_-]{6,32}")
-_REFERENCE = re.compile(r"tybee-pay:(order|unban):([1-9][0-9]{0,17})")
+_REFERENCE = re.compile(r"tybee-pay:(order|unban):([1-9][0-9]{0,17})(?::([1-9][0-9]{0,8}))?")
 
 
 @dataclass(frozen=True)
@@ -108,11 +109,11 @@ class TybeePayProvider(PaymentProvider):
             raise PaymentProviderError("Tybee Pay: WEB_SESSION_SECRET не настроен")
         return "tb_" + hmac.digest(secret, reference.encode(), "sha256").hex()[:29]
 
-    def recover_target(self, code: str, reference: str) -> tuple[str, int] | None:
+    def recover_target(self, code: str, reference: str) -> tuple[str, int, int] | None:
         match = _REFERENCE.fullmatch(reference)
         if match is None or not hmac.compare_digest(code, self.link_code(reference)):
             return None
-        return match[1], int(match[2])
+        return match[1], int(match[2]), int(match[3] or "1")
 
     async def get_link(
         self, code: str, config: ProviderRuntimeConfig,
@@ -123,13 +124,15 @@ class TybeePayProvider(PaymentProvider):
 
     async def create_link(
         self, *, invoice_id: int, amount: int, kind: Literal["order", "unban"],
-        config: ProviderRuntimeConfig, http_session: aiohttp.ClientSession | None = None,
+        config: ProviderRuntimeConfig, http_session: aiohttp.ClientSession | None = None, attempt: int = 1,
     ) -> Paylink:
         if amount < TYBEE_PAY_MIN_AMOUNT_RUB:
             raise PaymentProviderError(f"Tybee Pay: минимальная сумма оплаты — {TYBEE_PAY_MIN_AMOUNT_RUB} ₽")
         # The partner API ignores Idempotency-Key but supports a caller-supplied code.
         # Recover the same invoice after a timeout or a rolled-back local transaction.
         reference = f"tybee-pay:{kind}:{invoice_id}"
+        if attempt > 1:
+            reference = f"{reference}:{attempt}"
         code = self.link_code(reference)
         link = await self.get_link(code, config, http_session)
         if link is None:
@@ -185,9 +188,18 @@ class TybeePayProvider(PaymentProvider):
         signature = _header_ci(headers, "X-Tybee-Signature") or ""
         if not re.fullmatch(r"[0-9]{1,15}", timestamp) or not re.fullmatch(r"v1=[0-9a-f]{64}", signature):
             raise WebhookVerificationError("Invalid Tybee Pay signature")
-        expected = hmac.digest(config.secrets["api_key"].encode(), timestamp.encode() + b"." + raw_body, "sha256")
+        message = timestamp.encode() + b"." + raw_body
+        expected = hmac.digest(config.secrets["api_key"].encode(), message, "sha256")
+        previous_key_used = False
         if not hmac.compare_digest(signature[3:], expected.hex()):
-            raise WebhookVerificationError("Invalid Tybee Pay signature")
+            old_key = config.secrets.get("previous_api_key", "")
+            expires = config.secrets.get("previous_api_key_until", "")
+            previous_key_used = bool(
+                old_key and expires.isascii() and expires.isdecimal() and int(expires) > time.time()
+                and hmac.compare_digest(signature[3:], hmac.digest(old_key.encode(), message, "sha256").hex())
+            )
+            if not previous_key_used:
+                raise WebhookVerificationError("Invalid Tybee Pay signature")
         try:
             data = json.loads(raw_body)
         except (ValueError, UnicodeError) as exc:
@@ -203,6 +215,11 @@ class TybeePayProvider(PaymentProvider):
         link = self._parse_link(payload)
         if link.status != "paid":
             raise PaymentProviderError("Tybee Pay: ссылка в вебхуке не оплачена")
+        if previous_key_used:
+            # A retired key can signal a payment, but only the current API can confirm it.
+            confirmed = await self.get_link(link.code, config, http_session)
+            if confirmed is None or confirmed.status != "paid" or confirmed.amount_kop != link.amount_kop:
+                raise PaymentProviderError("Tybee Pay: API не подтвердил оплату после смены ключа")
         return WebhookEvent(
             provider=self.name, external_id=link.code, target_id=None,
             amount=Decimal(link.amount_kop) / 100, status="succeeded",

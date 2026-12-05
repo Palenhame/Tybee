@@ -128,6 +128,12 @@ _COLUMN_PATCHES = (
     "ALTER TABLE robokassa_payments ADD COLUMN IF NOT EXISTS approved_by BIGINT",
     "ALTER TABLE robokassa_payments ADD COLUMN IF NOT EXISTS proof_attachment_id BIGINT",
     "CREATE INDEX IF NOT EXISTS ix_robokassa_payments_external_id ON robokassa_payments (external_id)",
+    "ALTER TABLE tybee_pay_links ADD COLUMN IF NOT EXISTS attempt INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE tybee_pay_links ADD COLUMN IF NOT EXISTS check_failures INTEGER NOT NULL DEFAULT 0",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_tybee_pay_order_attempt ON tybee_pay_links (order_id, attempt)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_tybee_pay_unban_attempt ON tybee_pay_links (unban_payment_id, attempt)",
+    "ALTER TABLE tybee_pay_links DROP CONSTRAINT IF EXISTS tybee_pay_links_order_id_key",
+    "ALTER TABLE tybee_pay_links DROP CONSTRAINT IF EXISTS tybee_pay_links_unban_payment_id_key",
 )
 
 AVITO_ID_BASE = 10 ** 12
@@ -140,6 +146,7 @@ async def init_models() -> None:
     for attempt in range(10):
         try:
             async with engine.begin() as conn:
+                await conn.execute(text("SELECT pg_advisory_xact_lock(1511244814)"))
                 await conn.run_sync(Base.metadata.create_all)
                 for statement in _COLUMN_PATCHES:
                     await conn.execute(text(statement))

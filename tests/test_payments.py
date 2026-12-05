@@ -6,6 +6,7 @@ import json
 import sys
 import unittest
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
@@ -46,13 +47,15 @@ from app.finance import payroll
 from app.handlers.ban import process_unban_receipt
 from app.handlers.payment import process_payment_receipt
 from app.middlewares import _allowed_while_banned
-from app.services.payments.base import ProviderRuntimeConfig, WebhookVerificationError
+from app.services.payments.base import PaymentProviderError, ProviderRuntimeConfig, WebhookVerificationError
 from app.services.payments.config import load_provider_config, save_provider_config, set_active_provider
 from app.services.payments.gateway import prepare_order_payment, prepare_unban_payment
 from app.services.payments.providers.enot import EnotProvider
 from app.services.payments.providers.lava import LavaProvider
 from app.services.payments.providers.manual import ManualProvider
+from app.services.payments.providers.tybee_pay import TybeePayProvider
 from app.services.payments.providers.yookassa import YooKassaProvider
+from app.services.payments.settlement import finalize_order_payment, resolve_target_by_external_id
 from app.services.payments.tybee_pay import check_tybee_payment, reconcile_due_tybee_links
 from app.services.screens import show_payment
 from app.services.secret_box import decrypt_secret, encrypt_secret
@@ -81,9 +84,14 @@ _SECRET_SETTINGS = SimpleNamespace(web_session_secret="test-panel-secret-key")
 _TYBEE_API_KEY = "typ_test_fixture_synthetic_key"
 
 
-def _tybee_paylink(kind: str, target_id: int, amount_kop: int, status: str = "active") -> dict[str, object]:
+def _tybee_paylink(
+    kind: str, target_id: int, amount_kop: int, status: str = "active", *, attempt: int = 1,
+) -> dict[str, object]:
+    reference = f"tybee-pay:{kind}:{target_id}"
+    if attempt > 1:
+        reference = f"{reference}:{attempt}"
     code = "tb_" + hmac.new(
-        _SECRET_SETTINGS.web_session_secret.encode(), f"tybee-pay:{kind}:{target_id}".encode(), hashlib.sha256,
+        _SECRET_SETTINGS.web_session_secret.encode(), reference.encode(), hashlib.sha256,
     ).hexdigest()[:29]
     return {"code": code, "url": f"https://tybee.ru/paylink/{code}", "amount_kop": amount_kop, "status": status}
 
@@ -697,6 +705,121 @@ class PaymentsTestCase(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(order.status, "refund_pending" if paid_during_cancel else "cancelled")
                 self.assertEqual([method for method, _, _ in http.calls], ["GET", "POST", "GET"])
                 self.assertTrue(http.calls[1][1].endswith(f"/{link['code']}/cancel"))
+
+    async def test_tybee_pay_reissues_canceled_link_and_records_a_late_duplicate(self) -> None:
+        order_id = 150_000_000
+        old = _tybee_paylink("order", order_id, 10_000, "canceled")
+        new = _tybee_paylink("order", order_id, 10_000, attempt=2)
+        http = _FakeHttpSession([
+            _FakeResponse(404, {"ok": False, "error": "not_found"}),
+            _FakeResponse(201, {"ok": True, "paylink": new}),
+        ])
+        with (
+            patch("app.services.secret_box.get_settings", return_value=_SECRET_SETTINGS),
+            patch("app.services.payments.providers.tybee_pay.get_settings", return_value=_SECRET_SETTINGS),
+            patch("app.services.payments.webhooks.session_factory", self.factory),
+        ):
+            await self._configure_provider(
+                "tybee_pay", {"callback_url": "https://panel.example/payments/tybee_pay/webhook"},
+                {"api_key": _TYBEE_API_KEY},
+            )
+            async with self.factory() as session:
+                session.add(TybeePayLink(
+                    code=old["code"], order_id=order_id, amount_kop=10_000, url=old["url"], status="canceled",
+                ))
+                await session.flush()
+                order = await session.get(Order, order_id)
+                instruction = await prepare_order_payment(session, order, http_session=http)
+                self.assertEqual(instruction.external_id, new["code"])
+                self.assertEqual(await prepare_order_payment(session, order, http_session=http), instruction)
+                await session.commit()
+            self.assertEqual(http.calls[1][2]["json"]["comment"], f"tybee-pay:order:{order_id}:2")
+            async with TestClient(TestServer(create_web_application())) as client:
+                for link in (new, old, old):
+                    body, headers = _tybee_callback({**link, "status": "paid"})
+                    response = await client.post("/payments/tybee_pay/webhook", data=body, headers=headers)
+                    self.assertEqual(response.status, 200)
+            async with self.factory() as session:
+                order = await session.get(Order, order_id)
+                self.assertEqual(order.external_payment_id, new["code"])
+                self.assertEqual((await session.get(TybeePayLink, old["code"])).status, "paid")
+                self.assertEqual(await session.scalar(
+                    select(func.count()).select_from(SupportInbox).where(SupportInbox.kind == "payment_after_cancel")
+                ), 1)
+                self.assertEqual(await session.scalar(
+                    select(func.count()).select_from(SupportOutbox).where(SupportOutbox.kind == "approval")
+                ), 1)
+
+    async def test_tybee_pay_switch_preserves_and_reconciles_previous_provider(self) -> None:
+        order_id = 150_000_000
+        active = _tybee_paylink("order", order_id, 10_000)
+        with (
+            patch("app.services.secret_box.get_settings", return_value=_SECRET_SETTINGS),
+            patch("app.services.payments.providers.tybee_pay.get_settings", return_value=_SECRET_SETTINGS),
+            patch("app.services.payments.webhooks.session_factory", self.factory),
+        ):
+            await self._configure_provider(
+                "tybee_pay", {"callback_url": "https://panel.example/payments/tybee_pay/webhook"},
+                {"api_key": _TYBEE_API_KEY},
+            )
+            async with self.factory() as session:
+                order = await session.get(Order, order_id)
+                order.payment_provider = "yookassa"
+                order.external_payment_id = "previous-id"
+                order.payment_url = "https://checkout.example/previous-id"
+                http = _FakeHttpSession([_FakeResponse(200, {"ok": True, "paylink": active})])
+                self.assertIsNotNone(await prepare_order_payment(session, order, http_session=http))
+                await session.commit()
+            async with TestClient(TestServer(create_web_application())) as client:
+                body, headers = _tybee_callback({**active, "status": "paid"})
+                response = await client.post("/payments/tybee_pay/webhook", data=body, headers=headers)
+                self.assertEqual(response.status, 200)
+            for _ in range(2):
+                async with self.factory() as session:
+                    self.assertEqual(await resolve_target_by_external_id(session, "yookassa", "previous-id"), ("order", order_id))
+                    result = await finalize_order_payment(
+                        session, order_id, Decimal(100), provider="yookassa", external_id="previous-id",
+                    )
+                    self.assertEqual(result.status, "already_paid")
+                    await session.commit()
+            async with self.factory() as session:
+                order = await session.get(Order, order_id)
+                self.assertEqual(order.payment_provider, "tybee_pay")
+                self.assertEqual(await session.scalar(
+                    select(func.count()).select_from(SupportInbox).where(SupportInbox.kind == "payment_after_cancel")
+                ), 1)
+
+    async def test_tybee_pay_rotation_requires_api_confirmation_for_previous_key(self) -> None:
+        callback = {"callback_url": "https://panel.example/payments/tybee_pay/webhook"}
+        new_key = "typ_test_fixture_rotated_key"
+        with patch("app.services.secret_box.get_settings", return_value=_SECRET_SETTINGS):
+            await self._configure_provider("tybee_pay", callback, {"api_key": _TYBEE_API_KEY})
+            await self._configure_provider("tybee_pay", callback, {"api_key": new_key})
+            await self._configure_provider("tybee_pay", callback, {})
+            async with self.factory() as session:
+                cfg = await load_provider_config(session, "tybee_pay")
+                self.assertEqual(cfg.secrets["previous_api_key"], _TYBEE_API_KEY)
+                payload = (await get_payment_settings(None, session))["providers"]["tybee_pay"]
+                self.assertEqual(payload["secrets_set"], {"api_key": True})
+        paid = _tybee_paylink("order", 150_000_000, 10_000, "paid")
+        body, headers = _tybee_callback(paid)
+        http = _FakeHttpSession([_FakeResponse(200, {"ok": True, "paylink": paid})])
+        event = await TybeePayProvider().verify_and_parse_webhook(
+            headers=headers, query={}, raw_body=body, form_data=None, client_ip=None, config=cfg, http_session=http,
+        )
+        self.assertEqual(event.external_id, paid["code"])
+        self.assertEqual(http.calls[0][2]["headers"]["Authorization"], f"Bearer {new_key}")
+        unpaid = _FakeHttpSession([_FakeResponse(200, {"ok": True, "paylink": {**paid, "status": "active"}})])
+        with self.assertRaises(PaymentProviderError):
+            await TybeePayProvider().verify_and_parse_webhook(
+                headers=headers, query={}, raw_body=body, form_data=None, client_ip=None, config=cfg, http_session=unpaid,
+            )
+        expired = {**cfg.secrets, "previous_api_key_until": "1"}
+        with self.assertRaises(WebhookVerificationError):
+            await TybeePayProvider().verify_and_parse_webhook(
+                headers=headers, query={}, raw_body=body, form_data=None, client_ip=None,
+                config=ProviderRuntimeConfig("tybee_pay", True, callback, expired), http_session=http,
+            )
 
     async def test_tybee_pay_webhook_recovers_missing_local_link(self) -> None:
         order_id = 150_000_000

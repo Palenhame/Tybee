@@ -138,8 +138,7 @@ async def handle_provider_webhook(request: web.Request) -> web.Response:
             )
 
         if result.status in {"paid", "already_paid", "paid_after_cancel"}:
-            if result.status in {"paid", "paid_after_cancel"}:
-                await session.commit()
+            await session.commit()
             if provider == "robokassa":
                 return web.Response(text=f"OK{target_id}")
             return web.json_response({"ok": True})
