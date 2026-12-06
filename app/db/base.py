@@ -4,6 +4,7 @@ import asyncio
 import logging
 
 from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase
 
@@ -112,6 +113,27 @@ _COLUMN_PATCHES = (
     "ALTER TABLE support_threads ADD COLUMN IF NOT EXISTS transfer_requested_by BIGINT",
     "ALTER TABLE support_threads ADD COLUMN IF NOT EXISTS transfer_requested_at TIMESTAMPTZ",
     "UPDATE support_thread_messages SET direction = 'system' WHERE kind IN ('payment_success', 'payment_after_cancel') AND direction = 'client'",
+    # Multi-provider payments.
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_provider VARCHAR(24)",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS external_payment_id VARCHAR(128)",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_url TEXT",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_url_created_at TIMESTAMPTZ",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_approved_by BIGINT",
+    "ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_proof_attachment_id BIGINT",
+    "CREATE INDEX IF NOT EXISTS ix_orders_external_payment_id ON orders (external_payment_id)",
+    "ALTER TABLE robokassa_payments ADD COLUMN IF NOT EXISTS provider VARCHAR(24) NOT NULL DEFAULT 'robokassa'",
+    "ALTER TABLE robokassa_payments ADD COLUMN IF NOT EXISTS external_id VARCHAR(128)",
+    "ALTER TABLE robokassa_payments ADD COLUMN IF NOT EXISTS payment_url TEXT",
+    "ALTER TABLE robokassa_payments ADD COLUMN IF NOT EXISTS payment_url_created_at TIMESTAMPTZ",
+    "ALTER TABLE robokassa_payments ADD COLUMN IF NOT EXISTS approved_by BIGINT",
+    "ALTER TABLE robokassa_payments ADD COLUMN IF NOT EXISTS proof_attachment_id BIGINT",
+    "CREATE INDEX IF NOT EXISTS ix_robokassa_payments_external_id ON robokassa_payments (external_id)",
+    "ALTER TABLE tybee_pay_links ADD COLUMN IF NOT EXISTS attempt INTEGER NOT NULL DEFAULT 1",
+    "ALTER TABLE tybee_pay_links ADD COLUMN IF NOT EXISTS check_failures INTEGER NOT NULL DEFAULT 0",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_tybee_pay_order_attempt ON tybee_pay_links (order_id, attempt)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS uq_tybee_pay_unban_attempt ON tybee_pay_links (unban_payment_id, attempt)",
+    "ALTER TABLE tybee_pay_links DROP CONSTRAINT IF EXISTS tybee_pay_links_order_id_key",
+    "ALTER TABLE tybee_pay_links DROP CONSTRAINT IF EXISTS tybee_pay_links_unban_payment_id_key",
 )
 
 AVITO_ID_BASE = 10 ** 12
@@ -124,10 +146,12 @@ async def init_models() -> None:
     for attempt in range(10):
         try:
             async with engine.begin() as conn:
+                await conn.execute(text("SELECT pg_advisory_xact_lock(1511244814)"))
                 await conn.run_sync(Base.metadata.create_all)
                 for statement in _COLUMN_PATCHES:
                     await conn.execute(text(statement))
             await migrate_to_covers()
+            await migrate_payment_settings()
             return
         except Exception:
             logger.warning("DB not ready (attempt %d/10), retrying in 2s...", attempt + 1)
@@ -218,3 +242,73 @@ async def migrate_to_covers(factory=None) -> None:
                     )
                 )
         await session.commit()
+
+
+async def migrate_payment_settings(factory=None) -> None:
+    """Idempotent migration of legacy RobokassaSettings into multi-provider payment tables."""
+    import json
+
+    from app.db.models import PaymentProviderConfig, PaymentSettings, RobokassaSettings
+    from app.services import secret_box
+
+    factory = factory or session_factory
+    async with factory() as session:
+        changed = False
+        if await session.get(PaymentSettings, 1) is None:
+            session.add(PaymentSettings(id=1, active_provider="robokassa"))
+            changed = True
+
+        row = await session.get(RobokassaSettings, 1)
+        existing_rk = await session.get(PaymentProviderConfig, "robokassa")
+        needs_rk_migration = row is not None and (
+            existing_rk is None
+            or (not existing_rk.secrets_enc and bool(row.password1_enc or row.password2_enc))
+        )
+        if needs_rk_migration:
+            has_legacy_secrets = bool(row.password1_enc or row.password2_enc)
+            if has_legacy_secrets and not secret_box.key_configured():
+                logger.warning(
+                    "WEB_SESSION_SECRET is not configured; deferring Robokassa payment migration"
+                )
+            else:
+                public_config = {
+                    "shop_id": row.shop_id,
+                    "hash_algorithm": row.hash_algorithm,
+                    "is_test": bool(row.is_test),
+                }
+                secrets_enc = ""
+                enabled = False
+                if has_legacy_secrets:
+                    try:
+                        p1 = secret_box.decrypt_secret(row.password1_enc) if row.password1_enc else ""
+                        p2 = secret_box.decrypt_secret(row.password2_enc) if row.password2_enc else ""
+                        secrets_enc = secret_box.encrypt_secret(
+                            json.dumps({"password1": p1, "password2": p2})
+                        )
+                        enabled = bool(row.shop_id.strip() and p1 and p2)
+                    except secret_box.SecretBoxError as exc:
+                        logger.warning("Could not migrate Robokassa secrets: %s", exc)
+                        secrets_enc = ""
+                        enabled = False
+                if existing_rk is None:
+                    session.add(
+                        PaymentProviderConfig(
+                            provider="robokassa",
+                            enabled=enabled,
+                            public_config=public_config,
+                            secrets_enc=secrets_enc,
+                            updated_by=row.updated_by,
+                        )
+                    )
+                else:
+                    existing_rk.enabled = enabled
+                    existing_rk.public_config = public_config
+                    existing_rk.secrets_enc = secrets_enc
+                    existing_rk.updated_by = row.updated_by
+                changed = True
+
+        if changed:
+            try:
+                await session.commit()
+            except IntegrityError:
+                await session.rollback()

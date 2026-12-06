@@ -18,7 +18,7 @@ const Support = lazy(() => import("./pages/Support"));
 const Finance = lazy(() => import("./pages/Finance"));
 const Leaders = lazy(() => import("./pages/Leaders"));
 const Avito = lazy(() => import("./pages/Avito"));
-const Robokassa = lazy(() => import("./pages/Robokassa"));
+const Payments = lazy(() => import("./pages/Payments"));
 const Recovery = lazy(() => import("./pages/Recovery"));
 const Catalog = lazy(() => import("./pages/Catalog"));
 const Broadcasts = lazy(() => import("./pages/Broadcasts"));
@@ -45,7 +45,7 @@ const MENU: { to: string; label: string; icon: string; perm?: string }[] = [
   { to: "/catalog", icon: "catalog", label: "Каталог", perm: "catalog.manage" },
   { to: "/broadcasts", icon: "broadcasts", label: "Рассылки", perm: "broadcast.send" },
   { to: "/avito", icon: "avito", label: "Avito", perm: "avito.manage" },
-  { to: "/robokassa", icon: "finance", label: "Robokassa", perm: "robokassa.manage" },
+  { to: "/payments", icon: "finance", label: "Платежи", perm: "payments.*" },
   { to: "/recovery", icon: "support", label: "Импорт истории", perm: "recovery.import" },
   { to: "/staff", icon: "staff", label: "Сотрудники", perm: "staff.view" },
   { to: "/audit", icon: "audit", label: "Аудит", perm: "audit.view" },
@@ -126,11 +126,20 @@ function Layout({ me }: { me: Me }) {
   const openSupport = useCallback(() => navigate("/support"), [navigate]);
   useSupportAlerts(summary.data, has("support.chat"), openSupport);
   const anyFinance = me.permissions.some((p) => p.startsWith("finance.")) || has("buyout.manage");
-  const items = MENU.filter((m) => !m.perm || (m.perm === "finance.*" ? anyFinance : has(m.perm)));
+  const anyPayments = has("payments.manage") || has("payments.approve");
+  const items = MENU.filter((m) =>
+    !m.perm || (m.perm === "finance.*" ? anyFinance : m.perm === "payments.*" ? anyPayments : has(m.perm))
+  );
   const finSummary = useQuery({
     queryKey: ["fin-summary"],
     queryFn: () => api<{ requested: number }>("/api/finance/summary"),
     enabled: has("finance.payouts.approve"),
+    refetchInterval: live ? 60_000 : 15_000,
+  });
+  const pendingPayments = useQuery({
+    queryKey: ["payments-manual-pending"],
+    queryFn: () => api<{ total: number }>("/api/payments/manual/pending"),
+    enabled: has("payments.approve"),
     refetchInterval: live ? 60_000 : 15_000,
   });
   return (
@@ -150,6 +159,7 @@ function Layout({ me }: { me: Me }) {
               <span>{m.label}{m.to === "/finance" && !!finSummary.data?.requested && <small className="finance-nav-detail">Заявки на выплату</small>}</span>
               {m.to === "/support" && !!summary.data?.unread && <span className="badge bad nav-badge">{summary.data.unread}</span>}
               {m.to === "/finance" && !!finSummary.data?.requested && <span className="badge bad nav-badge" aria-label={`Заявок на выплату ожидают решения: ${finSummary.data.requested}`}>{finSummary.data.requested}</span>}
+              {m.to === "/payments" && !!pendingPayments.data?.total && <span className="badge bad nav-badge">{pendingPayments.data.total}</span>}
             </NavLink>
           ))}
           <a href="https://tybee.ru" target="_blank" rel="noreferrer" className="nav-store-link" title="Открыть витрину tybee.ru">
@@ -193,7 +203,8 @@ function Layout({ me }: { me: Me }) {
           {has("covers.manage") && <Route path="/covers/:slug" element={<CoverEdit />} />}
           {has("covers.manage") && <Route path="/login-bot" element={<LoginBot />} />}
           {has("avito.manage") && <Route path="/avito" element={<Avito />} />}
-          {has("robokassa.manage") && <Route path="/robokassa" element={<Robokassa />} />}
+          {anyPayments && <Route path="/payments" element={<Payments />} />}
+          <Route path="/robokassa" element={<Navigate to="/payments" replace />} />
           {has("recovery.import") && <Route path="/recovery" element={<Recovery />} />}
           {has("catalog.manage") && <Route path="/catalog" element={<Catalog />} />}
           {has("broadcast.send") && <Route path="/broadcasts" element={<Broadcasts />} />}

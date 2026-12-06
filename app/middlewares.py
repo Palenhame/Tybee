@@ -13,16 +13,22 @@ from app import repositories as repo
 from app.covers import registry
 from app.covers.loader import cover_text, cover_unban_fine
 from app.db.base import session_factory
-from app.db.models import User
+from app.db.models import User, UserCover
 from app.keyboards import inline
+from app.states import UserState
 
 logger = logging.getLogger(__name__)
 
 
-def _allowed_while_banned(event: TelegramObject) -> bool:
-    """Updates a banned user may still send: the Robokassa payment flow."""
+def _allowed_while_banned(event: TelegramObject, uc: UserCover | None = None) -> bool:
+    """Updates a banned user may still send: the unban payment flow."""
     if isinstance(event, CallbackQuery):
-        return event.data == "unban:pay"
+        data = event.data or ""
+        return data == "unban:pay" or data.startswith(("unban:manual_sent:", "unban:tybee_check:"))
+    if isinstance(event, Message):
+        if event.text and event.text.startswith("/start"):
+            return False
+        return uc is not None and uc.state == UserState.AWAIT_UNBAN_RECEIPT.value
     return False
 
 
@@ -87,6 +93,7 @@ class DbSessionMiddleware(BaseMiddleware):
             if cover is not None:
                 registry.cover_slug_var.set(cover.slug)
             user: User | None = None
+            uc: UserCover | None = None
             if tg_user is not None and cover is not None:
                 user = await repo.get_or_create_user(session, tg_user)
                 data["user"] = user
@@ -98,7 +105,7 @@ class DbSessionMiddleware(BaseMiddleware):
                     user is not None
                     and user.is_banned
                     and _is_private_user_event(event, data)
-                    and not _allowed_while_banned(event)
+                    and not _allowed_while_banned(event, uc)
                 ):
                     bot: Bot = data["bot"]
                     await _show_ban_screen(bot, user, self.cover_id)

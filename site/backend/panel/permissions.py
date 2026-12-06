@@ -25,6 +25,8 @@ class Perm(str, Enum):
     FINANCE_ANALYTICS = "finance.analytics"
     AVITO_MANAGE = "avito.manage"
     ROBOKASSA_MANAGE = "robokassa.manage"
+    PAYMENTS_MANAGE = "payments.manage"
+    PAYMENTS_APPROVE = "payments.approve"
     CATALOG_MANAGE = "catalog.manage"
     BROADCAST_SEND = "broadcast.send"
     RECOVERY_IMPORT = "recovery.import"
@@ -35,13 +37,16 @@ ROLE_PERMS: dict[StaffRole, frozenset[Perm]] = {
     R.ADMIN: frozenset(Perm),
     R.SUPPORT_LEAD: frozenset(
         {Perm.TEMPLATES_MANAGE, Perm.STAFF_VIEW, Perm.STAFF_MANAGE, Perm.AUDIT_VIEW, Perm.SUPPORT_CHAT,
-         Perm.SUPPORT_VIEW_ALL, Perm.SUPPORT_ASSIGN, Perm.FINANCE_BONUSES, Perm.FINANCE_PAYOUTS_PAY}
+         Perm.SUPPORT_VIEW_ALL, Perm.SUPPORT_ASSIGN, Perm.FINANCE_BONUSES, Perm.FINANCE_PAYOUTS_PAY,
+         Perm.PAYMENTS_APPROVE}
     ),
     R.FINANCE_MANAGER: frozenset(
-        {Perm.FINANCE_PAYOUTS_APPROVE, Perm.FINANCE_PAYOUTS_PAY, Perm.FINANCE_ANALYTICS, Perm.ORDERS_OPERATIONS_VIEW}
+        {Perm.FINANCE_PAYOUTS_APPROVE, Perm.FINANCE_PAYOUTS_PAY, Perm.FINANCE_ANALYTICS, Perm.ORDERS_OPERATIONS_VIEW,
+         Perm.PAYMENTS_APPROVE}
     ),
     R.ARBITRATION_AGENT: frozenset(
-        {Perm.SUPPORT_CHAT, Perm.SUPPORT_VIEW_ALL, Perm.ORDERS_INVOICE, Perm.ORDERS_OPERATIONS_VIEW, Perm.REFUNDS_MANAGE}
+        {Perm.SUPPORT_CHAT, Perm.SUPPORT_VIEW_ALL, Perm.ORDERS_INVOICE, Perm.ORDERS_OPERATIONS_VIEW, Perm.REFUNDS_MANAGE,
+         Perm.PAYMENTS_APPROVE}
     ),
     R.BUYOUT_AGENT: frozenset({Perm.SUPPORT_CHAT, Perm.SUPPORT_VIEW_ALL, Perm.BUYOUT_MANAGE}),
     R.CLIENT_MANAGER_1: frozenset({Perm.SUPPORT_CHAT, Perm.SUPPORT_VIEW_ALL}),

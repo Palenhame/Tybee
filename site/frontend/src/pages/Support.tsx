@@ -46,6 +46,9 @@ type OrderRow = {
   next_ping_at: string | null; allowed_transitions: { code: string; label: string }[];
   last_ping_at: string | null; can_ping: boolean;
   operations: { paid_amount: number | null; paid_at: string | null; refund_amount: number | null; refunded_at: string | null } | null;
+  payment_provider?: string | null;
+  payment_approved_by?: number | null;
+  payment_proof_attachment?: AttachmentBase | null;
 };
 type Detail = Row & {
   covers: string[]; orders: OrderRow[]; statuses: { code: string; label: string }[]; labels: Record<string, string>;
@@ -55,7 +58,8 @@ type Stale = {
   order_id: number; title: string | null; price: number | null; status: string; status_label: string;
   updated_at: string | null; last_ping_at: string | null; thread_id: number; client: string; can_ping: boolean;
 };
-type Attachment = { id: number; kind: string; mime: string; name: string; size: number; is_image: boolean; url: string; ephemeral: boolean; available: boolean; direction: "in" | "out" };
+type AttachmentBase = { id: number; mime: string; name: string; size: number; is_image: boolean; url: string; available: boolean };
+type Attachment = AttachmentBase & { kind: string; ephemeral: boolean; direction: "in" | "out" };
 type MsgOrder = {
   id: number; title: string; description: string | null; article: string | null; price: number | null;
   type: string; type_label: string; status: string; status_label: string;
@@ -83,7 +87,7 @@ function stabilizeSafariComposer(input: HTMLTextAreaElement) {
   requestAnimationFrame(() => requestAnimationFrame(() => { input.style.opacity = opacity; }));
 }
 
-function AttachmentView({ a }: { a: Attachment }) {
+function AttachmentView({ a }: { a: AttachmentBase }) {
   const [open, setOpen] = useState(false);
   const [blobUrl, setBlobUrl] = useState("");
   const [error, setError] = useState("");
@@ -136,6 +140,15 @@ function AttachmentView({ a }: { a: Attachment }) {
   );
 }
 type Agent = { telegram_id: number; display_name: string; on_shift: boolean; open: number };
+
+const PAYMENT_PROVIDER_LABELS: Record<string, string> = {
+  yookassa: "ЮKassa",
+  robokassa: "Robokassa",
+  enot: "Enot.io",
+  lava: "Lava",
+  tybee_pay: "Tybee Pay",
+  manual: "Ручная проверка",
+};
 
 const DELIVERY = { pending: "ожидает отправки…", sent: "✓ отправлено в канал", failed: "не отправлено", uncertain: "результат неизвестен" } as const;
 const messageTime = (value: string | null) => {
@@ -599,6 +612,7 @@ function Chat({ me, id }: { me: Me; id: number }) {
   const [shiftPrompt, setShiftPrompt] = useState<null | { action: string; retry: () => void }>(null);
   const [statusChange, setStatusChange] = useState<{ order: OrderRow; target: string } | null>(null);
   const [refundOrder, setRefundOrder] = useState<OrderRow | null>(null);
+  const [rejectPaymentOrder, setRejectPaymentOrder] = useState<OrderRow | null>(null);
   const [modal, setModal] = useState<"" | "transfer" | "invoice">("");
   const invoiceKey = useRef(newRequestKey());
   const [clientOpen, setClientOpen] = useState(false);
@@ -871,6 +885,28 @@ function Chat({ me, id }: { me: Me; id: number }) {
     onSuccess: () => { setErr(""); refresh(); toast("Тег обновлён"); },
     onError: (e: Error) => setErr(e.message),
   });
+  const manualApprove = useMutation({
+    mutationFn: (orderId: number) => api(`/api/payments/manual/orders/${orderId}/approve`, { method: "POST" }),
+    onSuccess: (_, orderId) => {
+      setErr("");
+      refresh();
+      void qc.invalidateQueries({ queryKey: ["payments-manual-pending"] });
+      toast(`Оплата заказа #${orderId} подтверждена`);
+    },
+    onError: (e: Error) => setErr(e.message),
+  });
+  const manualReject = useMutation({
+    mutationFn: ({ orderId, reason, target_status }: { orderId: number; reason: string; target_status: "awaiting_payment" | "rejected" }) =>
+      api(`/api/payments/manual/orders/${orderId}/reject`, json("POST", { reason, target_status })),
+    onSuccess: (_, vars) => {
+      setErr("");
+      setRejectPaymentOrder(null);
+      refresh();
+      void qc.invalidateQueries({ queryKey: ["payments-manual-pending"] });
+      toast(`Оплата заказа #${vars.orderId} отклонена`);
+    },
+    onError: (e: Error) => setErr(e.message),
+  });
   const d = detail.data;
   if (detail.error) return <Card className="card"><p className="error">{(detail.error as Error).message}</p></Card>;
   if (!d) return <div className="sup-chat"><ChatSkeleton /></div>;
@@ -1132,12 +1168,23 @@ function Chat({ me, id }: { me: Me; id: number }) {
         <small className="muted">Сначала новые · {orders.length} из {d.orders?.length ?? 0}</small>
         {!d.orders?.length && <p className="muted">Заказов нет</p>}
         {!!d.orders?.length && !orders.length && <p className="muted">Заказы не найдены</p>}
-        {orders.map((o) => (
+        {orders.map((o) => {
+          const canApproveManual = me.permissions.includes("payments.approve")
+            && (o.status === "payment_review" || (o.status === "awaiting_payment" && o.payment_provider === "manual"));
+          return (
           <div key={o.id} className="sup-order">
             <b>#{o.id}</b> {o.title} {o.price != null && `· ${o.price} ₽`}
             <small className="muted">Создан {fmtDate(o.created_at)}</small>
             <div className="muted">{d.labels?.[o.status] ?? o.status}</div>
+            {o.payment_provider && <div className="muted">Способ оплаты: {PAYMENT_PROVIDER_LABELS[o.payment_provider] ?? o.payment_provider}</div>}
             {o.operations && <div className="muted">Оплата: {o.operations.paid_at ? `${o.operations.paid_amount ?? 0} ₽ · ${fmtDate(o.operations.paid_at)}` : "не подтверждена"}<br />Возврат: {o.operations.refunded_at ? `${o.operations.refund_amount ?? 0} ₽ · ${fmtDate(o.operations.refunded_at)}` : "не зарегистрирован"}</div>}
+            {o.payment_proof_attachment && <AttachmentView a={o.payment_proof_attachment} />}
+            {canApproveManual && (
+              <div className="row-actions" style={{ justifyContent: "flex-start" }}>
+                <Button type="button" className="sm" disabled={manualApprove.isPending || manualReject.isPending} onClick={() => manualApprove.mutate(o.id)}>Подтвердить оплату</Button>
+                <Button type="button" className="bad sm" disabled={manualApprove.isPending || manualReject.isPending} onClick={() => setRejectPaymentOrder(o)}>Отклонить</Button>
+              </div>
+            )}
             {(isResponsible || d.can_refund || me.permissions.includes("buyout.manage")) && (
               <CustomSelect disabled={act.isPending || !o.allowed_transitions?.length} value="" onChange={(e) => {
                 const v = e.target.value;
@@ -1155,12 +1202,14 @@ function Chat({ me, id }: { me: Me; id: number }) {
                 onClick={() => act.mutate({ path: `orders/${o.id}/ping` })}>🔔 Напомнить</Button>
             )}
           </div>
-        ))}
+          );
+        })}
         </div>
       </DialogContent>
       </Dialog>
       {statusChange && <StatusModal order={statusChange.order} target={statusChange.target} label={d.labels[statusChange.target]} pending={act.isPending} err={err} onClose={() => setStatusChange(null)} onSubmit={(reason) => act.mutate({ path: `orders/${statusChange.order.id}/status`, body: { status: statusChange.target, expected_status: statusChange.order.status, reason } }, { onSuccess: () => setStatusChange(null) })} />}
       {refundOrder && <RefundModal order={refundOrder} onClose={() => setRefundOrder(null)} pending={act.isPending} err={err} onSubmit={(body) => act.mutate({ path: `orders/${refundOrder.id}/status`, body }, { onSuccess: () => setRefundOrder(null) })} />}
+      {rejectPaymentOrder && <RejectManualPaymentModal order={rejectPaymentOrder} onClose={() => setRejectPaymentOrder(null)} pending={manualReject.isPending} err={err} onSubmit={(body) => manualReject.mutate({ orderId: rejectPaymentOrder.id, ...body })} />}
       {modal === "transfer" && <TransferModal onClose={() => setModal("")} pending={act.isPending} onPick={(body) => act.mutate({ path: `threads/${id}/transfer`, body })} err={err} />}
       {modal === "invoice" && <InvoiceModal onClose={() => setModal("")} onSubmit={(b) => act.mutate({ path: `threads/${id}/invoice`, body: b })} err={err} pending={act.isPending} />}
       {shiftPrompt && (
@@ -1211,6 +1260,22 @@ function RefundModal({ order, onClose, onSubmit, pending, err }: { order: OrderR
     <label>Фактически возвращено, ₽<Input type="number" min={0} required value={amount} onChange={(e) => setAmount(e.target.value)} /></label>
     <label>Подтверждение / номер операции<Input required maxLength={500} value={reference} onChange={(e) => setReference(e.target.value)} /></label>
     {err && <p className="error">{err}</p>}<div className="row-actions"><Button type="button" className="ghost" onClick={onClose} disabled={pending}>Отмена</Button><Button disabled={pending || !reference.trim() || !amount}>Подтвердить выполненный возврат</Button></div>
+  </form></DialogContent></Dialog>;
+}
+
+function RejectManualPaymentModal({ order, onClose, onSubmit, pending, err }: { order: OrderRow; onClose: () => void; onSubmit: (body: { reason: string; target_status: "awaiting_payment" | "rejected" }) => void; pending: boolean; err: string }) {
+  const [reason, setReason] = useState("");
+  const [targetStatus, setTargetStatus] = useState<"awaiting_payment" | "rejected">("awaiting_payment");
+  return <Dialog open onOpenChange={(v) => { if (!v && !pending) onClose(); }}><DialogContent className="app-dialog" aria-describedby={undefined}><form className="form" onSubmit={(e) => { e.preventDefault(); onSubmit({ reason: reason.trim(), target_status: targetStatus }); }}>
+    <DialogTitle>Отклонить оплату заказа #{order.id}</DialogTitle>
+    <label>Дальнейший статус заказа
+      <CustomSelect value={targetStatus} onChange={(e) => setTargetStatus(e.target.value as "awaiting_payment" | "rejected")}>
+        <option value="awaiting_payment">Вернуть в ожидание оплаты</option>
+        <option value="rejected">Отклонить заказ</option>
+      </CustomSelect>
+    </label>
+    <label>Причина отказа (увидит клиент)<Textarea rows={3} maxLength={500} value={reason} onChange={(e) => setReason(e.target.value)} placeholder="Например: чек не читается или сумма не совпадает" /></label>
+    {err && <p className="error">{err}</p>}<div className="row-actions"><Button type="button" className="ghost" onClick={onClose} disabled={pending}>Отмена</Button><Button type="submit" className="bad" disabled={pending}>{pending ? "Отклоняем…" : "Отклонить оплату"}</Button></div>
   </form></DialogContent></Dialog>;
 }
 

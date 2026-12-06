@@ -19,7 +19,14 @@ from app.db.models import (
 from app.support.common import NOTIFY_ROLES, now
 
 logger = logging.getLogger(__name__)
-SYSTEM_KINDS = {"delivery_failed", "close", "new_client", "payment_success", "payment_after_cancel"}
+SYSTEM_KINDS = {
+    "delivery_failed",
+    "close",
+    "new_client",
+    "payment_success",
+    "payment_after_cancel",
+    "payment_review",
+}
 
 
 @dataclass
@@ -119,6 +126,12 @@ async def _process_event(session: AsyncSession, event: SupportInbox) -> Notifica
         thread.due_at = None
     elif event.kind == "new_client":
         thread.status = "open"
+    elif event.kind == "payment_review":
+        thread.status = "open"
+        thread.needs_reply = True
+        thread.waiting_since = thread.waiting_since or now()
+        thread.last_client_message_at = event.created_at or now()
+        thread.unread = (thread.unread or 0) + 1
     else:
         thread.status = "open"
         if not is_system:
@@ -130,7 +143,7 @@ async def _process_event(session: AsyncSession, event: SupportInbox) -> Notifica
 
     # Keep thread ownership even when the assigned staff member is off-shift;
     # only release if the employee was deactivated/deleted.
-    if not is_system and thread.assigned_to is not None:
+    if (not is_system or event.kind == "payment_review") and thread.assigned_to is not None:
         owner = await session.get(Staff, thread.assigned_to)
         if owner is None or not owner.is_active:
             thread.assigned_to = None
@@ -148,7 +161,7 @@ async def _process_event(session: AsyncSession, event: SupportInbox) -> Notifica
             kind="new_client",
             assigned=False,
         )
-    if is_system:
+    if is_system and event.kind != "payment_review":
         return None
 
     assigned = thread.assigned_to is not None

@@ -1,15 +1,16 @@
 import { Card } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import { api, json } from "../api";
+import { api, json, NetworkError } from "../api";
 import { CustomSelect } from "../Controls";
 import { Skeleton } from "../Skeletons";
 import { ThemeToggle } from "../theme";
 import { InteractiveGrinya } from "../TybeeLogo";
 
-type BotLogin = { url: string; bot_username: string; expires_in: number };
+type BotLogin = { url: string; bot_username: string };
+type BotLoginStatus = ({ status: "pending" } & BotLogin) | { status: "ok" | "expired" };
 type DevStaff = { telegram_id: number; display_name: string; role: string; role_label: string };
 
 const DEV_PICK_KEY = "tybee.dev-staff";
@@ -28,16 +29,17 @@ export default function Login() {
     if (link === "denied") return "Доступ к панели отключён — обратитесь к руководителю.";
     return "";
   });
-  const [botLogin, setBotLogin] = useState<BotLogin | null>(null);
+  const [botLogin, setBotLogin] = useState<BotLogin | null>();
+  const [changingLogin, setChangingLogin] = useState(false);
   const [devStaff, setDevStaff] = useState<DevStaff[] | null>(null);
   const [devId, setDevId] = useState(() => window.localStorage.getItem(DEV_PICK_KEY) ?? "");
   const qc = useQueryClient();
   const nav = useNavigate();
 
-  const done = async () => {
+  const done = useCallback(async () => {
     await qc.invalidateQueries({ queryKey: ["me"] });
     nav("/", { replace: true });
-  };
+  }, [qc, nav]);
 
   useEffect(() => { api("/api/auth/config").then(setCfg).catch((e) => setError(e.message)); }, []);
 
@@ -59,31 +61,40 @@ export default function Login() {
     box.current.replaceChildren(s);
   }, [cfg]);
 
-  // Sign-in through the login bot: poll until the user confirms in Telegram.
+  // Restore the attempt on mount, including after returning from Telegram.
   useEffect(() => {
-    if (!botLogin) return;
+    if (botLogin === null) return;
     let stopped = false;
-    const timer = window.setInterval(async () => {
+    const poll = async () => {
       try {
-        const r = await api<{ status: string }>("/api/auth/bot-login");
+        const r = await api<BotLoginStatus>("/api/auth/bot-login", { cache: "no-store" });
         if (stopped) return;
-        if (r.status === "ok") { window.clearInterval(timer); await done(); }
-        else if (r.status === "expired") {
-          window.clearInterval(timer);
+        if (r.status === "ok") {
+          await done();
+        } else if (r.status === "pending") {
+          if (botLogin) timer = window.setTimeout(poll, 2000);
+          else setBotLogin(r);
+        } else {
           setBotLogin(null);
-          setError("Ссылка для входа устарела — нажмите кнопку ещё раз.");
+          if (botLogin) setError("Ссылка для входа устарела — нажмите кнопку ещё раз.");
         }
       } catch (e: any) {
-        window.clearInterval(timer);
+        if (stopped) return;
+        if (botLogin && e instanceof NetworkError) {
+          timer = window.setTimeout(poll, 2000);
+          return;
+        }
         setBotLogin(null);
         setError(e.message);
       }
-    }, 2000);
-    return () => { stopped = true; window.clearInterval(timer); };
-  }, [botLogin]);
+    };
+    let timer = window.setTimeout(poll, botLogin ? 2000 : 0);
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [botLogin, done]);
 
   const startBotLogin = async () => {
     setError("");
+    setChangingLogin(true);
     // Open the tab synchronously so popup blockers allow it, then point it at the bot.
     const tab = window.open("", "_blank");
     try {
@@ -93,6 +104,21 @@ export default function Login() {
     } catch (e: any) {
       tab?.close();
       setError(e.message);
+    } finally {
+      setChangingLogin(false);
+    }
+  };
+
+  const cancelBotLogin = async () => {
+    setChangingLogin(true);
+    setBotLogin(null);
+    try {
+      await api("/api/auth/bot-login", { method: "DELETE" });
+    } catch (e: any) {
+      setBotLogin(botLogin);
+      setError(e.message);
+    } finally {
+      setChangingLogin(false);
     }
   };
 
@@ -149,7 +175,7 @@ export default function Login() {
         {!cfg && <div className="" aria-hidden="true"><Skeleton style={{ width: "100%", height: 42, borderRadius: 9, marginTop: 8 }} /><Skeleton style={{ width: "62%", height: 12, marginTop: 14 }} /></div>}
         {widgetHostOk() && <div ref={box} className="widget" />}
         {cfg?.bot_username && !botLogin && (
-          <Button className="login-tg-btn" onClick={startBotLogin}>
+          <Button className="login-tg-btn" disabled={botLogin === undefined || changingLogin} onClick={startBotLogin}>
             <svg viewBox="0 0 24 24" width="18" height="18" fill="currentColor" aria-hidden="true" style={{ marginRight: 6 }}>
               <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm4.64 6.8c-.15 1.58-.8 5.42-1.13 7.19-.14.75-.42 1-.68 1.03-.58.05-1.02-.38-1.58-.75-.88-.58-1.38-.94-2.23-1.5-.99-.65-.35-1.01.22-1.59.15-.15 2.71-2.48 2.76-2.69a.2.2 0 0 0-.05-.18c-.06-.05-.14-.03-.21-.02-.09.02-1.49.95-4.22 2.79-.4.27-.76.41-1.08.4-.36-.01-1.04-.2-1.55-.37-.63-.2-1.12-.31-1.08-.66.02-.18.27-.36.74-.55 2.92-1.27 4.86-2.11 5.83-2.52 2.77-1.16 3.35-1.36 3.73-1.36.08 0 .27.02.39.12.1.08.13.19.14.27-.01.06.01.24 0 .38z"/>
             </svg>
@@ -162,7 +188,7 @@ export default function Login() {
               Откройте <a href={botLogin.url} target="_blank" rel="noreferrer">@{botLogin.bot_username}</a>,
               нажмите «Запустить» и «Подтвердить вход». Страница обновится сама.
             </p>
-            <p className="muted">Ждём подтверждения… <Button className="link" onClick={() => setBotLogin(null)}>отмена</Button></p>
+            <p className="muted">Ждём подтверждения… <Button className="link" onClick={cancelBotLogin}>отмена</Button></p>
           </div>
         )}
         {cfg && !cfg.bot_username && !cfg.dev_login && (

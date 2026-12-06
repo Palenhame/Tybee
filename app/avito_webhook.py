@@ -22,6 +22,11 @@ from app.robokassa_webhook import (
     handle_robokassa_result,
     handle_robokassa_success,
 )
+from app.services.payments.webhooks import (
+    handle_payment_fail,
+    handle_payment_success,
+    handle_provider_webhook,
+)
 from app.services.avito import AvitoError, client_for_profile
 from app.services.secret_box import webhook_hash
 from app.services.support_transport import get_or_create_avito_user, queue_support_message
@@ -55,20 +60,41 @@ def _trusted_proxy(address: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bo
     return False
 
 
-def _rate_key(request: web.Request) -> str:
+def _normalize_ip(
+    address: ipaddress.IPv4Address | ipaddress.IPv6Address,
+) -> ipaddress.IPv4Address | ipaddress.IPv6Address:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped
+    return address
+
+
+def resolve_client_ip(request: web.Request) -> str:
     remote = request.remote or "unknown"
     try:
-        address = ipaddress.ip_address(remote)
+        address = _normalize_ip(ipaddress.ip_address(remote))
     except ValueError:
         return remote
     if address.is_loopback or _trusted_proxy(address):
-        forwarded = request.headers.get("X-Forwarded-For", "").split(",", 1)[0].strip()
-        if forwarded:
+        raw_xff = request.headers.get("X-Forwarded-For", "")
+        last_valid: str | None = None
+        for hop in reversed(raw_xff.split(",")):
+            candidate = hop.strip()
+            if not candidate:
+                continue
             try:
-                return str(ipaddress.ip_address(forwarded))
+                hop_addr = _normalize_ip(ipaddress.ip_address(candidate))
             except ValueError:
-                pass
+                continue
+            last_valid = str(hop_addr)
+            if not (hop_addr.is_loopback or _trusted_proxy(hop_addr)):
+                return str(hop_addr)
+        if last_valid is not None:
+            return last_valid
     return str(address)
+
+
+def _rate_key(request: web.Request) -> str:
+    return resolve_client_ip(request)
 
 
 def _prune_rate_keys(now: float) -> None:
@@ -296,6 +322,10 @@ def create_web_application() -> web.Application:
     app.router.add_post("/robokassa/result", handle_robokassa_result)
     app.router.add_get("/robokassa/success", handle_robokassa_success)
     app.router.add_get("/robokassa/fail", handle_robokassa_fail)
+    app.router.add_get("/payments/{provider}/webhook", handle_provider_webhook)
+    app.router.add_post("/payments/{provider}/webhook", handle_provider_webhook)
+    app.router.add_get("/payments/success", handle_payment_success)
+    app.router.add_get("/payments/fail", handle_payment_fail)
     return app
 
 
@@ -303,7 +333,7 @@ async def start_web_server() -> web.AppRunner:
     settings = get_settings()
     runner = web.AppRunner(create_web_application())
     await runner.setup()
-    site = web.TCPSite(runner, host="0.0.0.0", port=settings.avito_webhook_port)
+    site = web.TCPSite(runner, host=settings.avito_webhook_host, port=settings.avito_webhook_port)
     await site.start()
     logger.info("Webhook server listening on port %s", settings.avito_webhook_port)
     return runner

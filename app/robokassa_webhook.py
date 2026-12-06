@@ -1,30 +1,19 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 from aiohttp import web
-from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
 
-from app import texts
 from app.db.base import session_factory
-from app.db.models import Cover, Order, RobokassaPayment, SupportOutbox, SupportThread, User
-from app.services.robokassa import RobokassaConfig, load_robokassa_config, valid_result_signature
-from app.services.support_transport import queue_support_message
+from app.db.models import RobokassaPayment
+from app.services.payments.base import ProviderRuntimeConfig, WebhookVerificationError
+from app.services.payments.config import load_provider_config
+from app.services.payments.providers import get_provider
+from app.services.payments.settlement import finalize_order_payment, finalize_unban_payment
+from app.services.robokassa import load_robokassa_config
 
-_FULFILLMENT = {
-    "accepted",
-    "bought",
-    "shipping_to_ru",
-    "customs",
-    "shipping_in_ru",
-    "awaiting_pickup",
-    "received",
-}
-
-
-_REFUNDS = {"refund_pending", "refunded"}
+_DEFAULT_LOAD_ROBOKASSA_CONFIG = load_robokassa_config
 
 
 def _payment_page(title: str, message: str) -> web.Response:
@@ -54,76 +43,6 @@ async def handle_robokassa_fail(_request: web.Request) -> web.Response:
     )
 
 
-async def _paid_after_cancel(session: AsyncSession, order: Order) -> web.Response:
-    """ТЗ-2, B.4: money arrived for a cancelled order -> accept it and start a refund."""
-    user = await session.get(User, order.user_id)
-    if user is None:
-        return web.Response(status=404, text="Customer not found")
-    order.status = "refund_pending"
-    order.paid_at = datetime.now(timezone.utc)
-    order.paid_amount = order.price
-    order.paid_staff_id = await session.scalar(
-        select(SupportThread.assigned_to).where(SupportThread.user_id == order.user_id)
-    )
-    session.add(
-        SupportOutbox(
-            user_id=order.user_id,
-            order_id=order.id,
-            kind="status:refund_pending",
-            body=f"📦 Заказ #{order.id}: новый статус — <b>{texts.STATUS_LABELS['refund_pending']}</b>",
-            cover_id=order.cover_id,
-        )
-    )
-    await queue_support_message(
-        session,
-        user,
-        f"Оплата по отменённому заказу #{order.id} — нужен возврат ({order.price} ₽)",
-        kind="payment_after_cancel",
-        order_id=order.id,
-        external_id=f"robokassa:{order.id}",
-        cover=await session.get(Cover, order.cover_id) if order.cover_id else None,
-    )
-    await session.commit()
-    return web.Response(text=f"OK{order.id}")
-
-
-async def _process_unban_payment(
-    session: AsyncSession,
-    payment: RobokassaPayment,
-    amount: Decimal,
-    out_sum: str,
-    inv_id: str,
-    signature: str,
-    *,
-    config: RobokassaConfig,
-) -> web.Response:
-    if amount != Decimal(payment.amount):
-        return web.Response(status=400, text="Invalid payment amount")
-    if not valid_result_signature(out_sum, inv_id, signature, config=config):
-        return web.Response(status=403, text="Invalid signature")
-    if payment.status == "paid":
-        return web.Response(text=f"OK{payment.id}")
-    if payment.status != "pending":
-        return web.Response(status=409, text="Payment cannot be processed")
-    user = await session.get(User, payment.user_id)
-    if user is None:
-        return web.Response(status=404, text="Customer not found")
-    payment.status = "paid"
-    payment.processed_at = func.now()
-    user.is_banned = False
-    session.add(
-        SupportOutbox(
-            user_id=user.id,
-            order_id=None,
-            kind="unbanned",
-            body=texts.UNBANNED,
-            cover_id=payment.cover_id,
-        )
-    )
-    await session.commit()
-    return web.Response(text=f"OK{payment.id}")
-
-
 async def process_robokassa_result(params: dict[str, str]) -> web.Response:
     out_sum = params.get("OutSum", "")
     inv_id = params.get("InvId", "")
@@ -138,63 +57,74 @@ async def process_robokassa_result(params: dict[str, str]) -> web.Response:
     except (ValueError, InvalidOperation):
         return web.Response(status=400, text="Invalid payment parameters")
 
+    adapter = get_provider("robokassa")
     async with session_factory() as session:
-        config = await load_robokassa_config(session)
-        if not config.ready:
+        if load_robokassa_config is not _DEFAULT_LOAD_ROBOKASSA_CONFIG:
+            rk_config = await load_robokassa_config(session)
+            cfg = ProviderRuntimeConfig(
+                provider="robokassa",
+                enabled=rk_config.ready,
+                public={
+                    "shop_id": rk_config.shop_id,
+                    "hash_algorithm": rk_config.hash_algorithm,
+                    "is_test": rk_config.test,
+                },
+                secrets={
+                    "password1": rk_config.password1,
+                    "password2": rk_config.password2,
+                },
+            )
+        else:
+            cfg = await load_provider_config(session, "robokassa")
+
+        if not adapter.is_configured(cfg.public, cfg.secrets):
             return web.Response(status=503, text="Robokassa is not configured")
-        unban_payment = await session.scalar(select(RobokassaPayment).where(RobokassaPayment.id == order_id).with_for_update().execution_options(populate_existing=True))
-        if unban_payment is not None:
-            return await _process_unban_payment(
-                session, unban_payment, amount, out_sum, inv_id, signature, config=config
-            )
 
-        order = await session.scalar(select(Order).where(Order.id == order_id).with_for_update().execution_options(populate_existing=True))
-        if order is None:
-            return web.Response(status=404, text="Order not found")
-        if order.price is None or amount != Decimal(order.price):
-            return web.Response(status=400, text="Invalid payment amount")
-        if not valid_result_signature(out_sum, inv_id, signature, config=config):
+        try:
+            event = await adapter.verify_and_parse_webhook(
+                headers={},
+                query={},
+                raw_body=b"",
+                form_data=params,
+                client_ip=None,
+                config=cfg,
+            )
+        except WebhookVerificationError:
             return web.Response(status=403, text="Invalid signature")
-        if order.status == "approved" or order.status in _FULFILLMENT:
-            return web.Response(text=f"OK{order.id}")
-        if order.status in _REFUNDS and order.paid_at is not None:
-            return web.Response(text=f"OK{order.id}")  # repeated notification
-        if order.status == "cancelled":
-            return await _paid_after_cancel(session, order)
-        if order.status not in {"awaiting_payment", "payment_review"}:
-            return web.Response(status=409, text="Order cannot be paid")
 
-        user = await session.get(User, order.user_id)
-        if user is None:
-            return web.Response(status=404, text="Customer not found")
-        order.status = "approved"
-        order.paid_at = datetime.now(timezone.utc)
-        order.paid_amount = order.price
-        order.paid_staff_id = await session.scalar(
-            select(SupportThread.assigned_to).where(SupportThread.user_id == order.user_id)
+        target_id = event.target_id or order_id
+        event_amount = event.amount or amount
+        is_unban = (
+            await session.scalar(select(RobokassaPayment.id).where(RobokassaPayment.id == target_id))
+            is not None
         )
-        from app.finance import payroll
-        await payroll.credit_order_paid(session, order)
-        session.add(
-            SupportOutbox(
-                user_id=order.user_id,
-                order_id=order.id,
-                kind="approval",
-                body=f"Оплата Robokassa по заказу #{order.id} подтверждена",
-                cover_id=order.cover_id,
+        if is_unban:
+            result = await finalize_unban_payment(
+                session,
+                target_id,
+                event_amount,
+                provider="robokassa",
             )
-        )
-        await queue_support_message(
-            session,
-            user,
-            f"Robokassa подтвердила оплату по заказу #{order.id} на сумму {order.price} ₽",
-            kind="payment_success",
-            order_id=order.id,
-            external_id=f"robokassa:{order.id}",
-            cover=await session.get(Cover, order.cover_id) if order.cover_id else None,
-        )
-        await session.commit()
-        return web.Response(text=f"OK{order.id}")
+        else:
+            result = await finalize_order_payment(
+                session,
+                target_id,
+                event_amount,
+                provider="robokassa",
+            )
+
+        if result.status in {"paid", "already_paid", "paid_after_cancel"}:
+            await session.commit()
+            return web.Response(text=f"OK{target_id}")
+        if result.status == "not_found":
+            if result.order is None and result.unban_payment is None:
+                return web.Response(status=404, text="Order not found")
+            return web.Response(status=404, text="Customer not found")
+        if result.status == "amount_mismatch":
+            return web.Response(status=400, text="Invalid payment amount")
+        if is_unban:
+            return web.Response(status=409, text="Payment cannot be processed")
+        return web.Response(status=409, text="Order cannot be paid")
 
 
 async def handle_robokassa_result(request: web.Request) -> web.Response:

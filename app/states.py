@@ -13,6 +13,8 @@ class UserState(str, Enum):
     MENU = "menu"
     AWAIT_ARTICLE = "await_article"
     AWAIT_PERSONAL = "await_personal"
+    AWAIT_PAYMENT_RECEIPT = "await_payment_receipt"
+    AWAIT_UNBAN_RECEIPT = "await_unban_receipt"
     DIALOG = "dialog"
     # Legacy Telegram-admin states, reset to MENU on startup after the panel migration.
     ADMIN_ADD_PRODUCT = "admin_add_product"

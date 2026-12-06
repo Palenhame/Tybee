@@ -95,7 +95,7 @@ export const PAYOUT_STATUS: Record<string, { label: string; cls: string }> = {
 
 export const AUDIT_GROUPS: Record<string, string> = {
   auth: "Вход", staff: "Сотрудники", support: "Поддержка", finance: "Финансы", catalog: "Каталог",
-  cover: "Боты-обложки", avito: "Авито", robokassa: "Robokassa", broadcast: "Рассылки",
+  cover: "Боты-обложки", avito: "Авито", robokassa: "Robokassa", payments: "Платежи", broadcast: "Рассылки",
 };
 export const AUDIT_ACTIONS: Record<string, string> = {
   "support.note": "Внутренняя заметка",
@@ -170,6 +170,12 @@ export const AUDIT_ACTIONS: Record<string, string> = {
   "avito.profile.subscribe": "Подписка на уведомления Авито",
   "avito.settings.update": "Изменён адрес webhook Авито",
   "robokassa.update": "Изменены настройки Robokassa",
+  "payments.active": "Смена активной платёжной системы",
+  "payments.provider.update": "Обновление настроек платёжной системы",
+  "payments.manual.approve": "Подтверждение ручной оплаты заказа",
+  "payments.manual.reject": "Отклонение ручной оплаты заказа",
+  "payments.manual.unban_approve": "Подтверждение ручной оплаты разбана",
+  "payments.manual.unban_reject": "Отклонение ручной оплаты разбана",
   "support.recovery.execute": "Импортирована старая история поддержки",
   "broadcast.create": "Запущена рассылка",
   "broadcast.test": "Тестовая рассылка себе",
@@ -191,6 +197,8 @@ export const PERM_LABELS: Record<string, string> = {
   "refunds.manage": "Возвраты",
   "recovery.import": "Импорт старой истории",
   "robokassa.manage": "Настройки Robokassa",
+  "payments.manage": "Настройка платёжных систем",
+  "payments.approve": "Проверка и подтверждение оплат",
   "staff.manage": "Управление сотрудниками",
   "staff.view": "Просмотр сотрудников",
   "support.templates.manage": "Управление шаблонами ответов",

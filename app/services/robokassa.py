@@ -133,7 +133,7 @@ async def create_unban_payment(
         select(RobokassaPayment)
         .where(
             RobokassaPayment.user_id == user.id,
-            RobokassaPayment.status == "pending",
+            RobokassaPayment.status.in_(("pending", "review")),
         )
         .order_by(RobokassaPayment.id.desc())
         .limit(1)

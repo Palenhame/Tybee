@@ -27,6 +27,7 @@ from panel.routes import (
     leaderboard,
     logistics,
     login_settings,
+    payments,
     payroll,
     recovery,
     robokassa,
@@ -148,6 +149,7 @@ def create_app() -> FastAPI:
     app.include_router(leaderboard.router)
     app.include_router(logistics.router)
     app.include_router(avito.router)
+    app.include_router(payments.router)
     app.include_router(robokassa.router)
     app.include_router(catalog.router)
     app.include_router(broadcasts.router)

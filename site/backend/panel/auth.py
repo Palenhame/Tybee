@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Any
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 from sqlalchemy import select, delete
@@ -99,7 +99,9 @@ async def session_staff(session: AsyncSession, cookie: dict) -> Staff | None:
 async def current_staff(request: Request, session: AsyncSession = Depends(get_session)) -> Staff:
     staff = await session_staff(session, request.session)
     if staff is None:
-        request.session.clear()
+        # A browser can check /me while it is still waiting for the Telegram bot.
+        request.session.pop("session_token", None)
+        request.session.pop("dev_login", None)
         raise HTTPException(401, "Требуется вход или доступ отключён")
     return staff
 
@@ -216,8 +218,15 @@ BOT_LOGIN_PREFIX = "login_"
 @dataclass
 class BotLoginAttempt:
     created: float
+    bot_username: str
     staff_id: int | None = None
     profile: dict[str, Any] = field(default_factory=dict)
+
+    def link(self, token: str) -> dict[str, str]:
+        return {
+            "url": f"https://t.me/{self.bot_username}?start={BOT_LOGIN_PREFIX}{token}",
+            "bot_username": self.bot_username,
+        }
 
 
 _bot_logins: dict[str, BotLoginAttempt] = {}
@@ -239,9 +248,9 @@ async def confirm_bot_login(
     session: AsyncSession, token: str, tg_id: int, name: str | None, username: str | None
 ) -> Staff:
     """Called by the login bot when the user confirms. Raises HTTPException with a user-facing detail."""
+    staff = await session.get(Staff, tg_id)
     if not bot_login_pending(token):
         raise HTTPException(410, "Ссылка для входа устарела. Обновите страницу входа на сайте.")
-    staff = await session.get(Staff, tg_id)
     if staff is None or not staff.is_active:
         raise HTTPException(403, "Вы не числитесь в сотрудниках — обратитесь к руководителю за приглашением.")
     _bot_logins[token].staff_id = tg_id
@@ -261,25 +270,26 @@ async def bot_login_start(request: Request) -> dict[str, Any]:
     if len(_bot_logins) >= 4096:
         raise HTTPException(503, "Слишком много попыток входа, попробуйте позже")
     token = secrets.token_urlsafe(18)
-    _bot_logins[token] = BotLoginAttempt(created=time.time())
+    attempt = BotLoginAttempt(created=time.time(), bot_username=username)
+    _bot_logins[token] = attempt
     request.session["bot_login"] = token
-    return {
-        "url": f"https://t.me/{username}?start={BOT_LOGIN_PREFIX}{token}",
-        "bot_username": username,
-        "expires_in": BOT_LOGIN_TTL_SEC,
-    }
+    return {**attempt.link(token), "expires_in": BOT_LOGIN_TTL_SEC}
 
 
 @router.get("/bot-login")
-async def bot_login_poll(request: Request, session: AsyncSession = Depends(get_session)) -> dict[str, Any]:
+async def bot_login_poll(
+    request: Request, response: Response, session: AsyncSession = Depends(get_session),
+) -> dict[str, Any]:
+    response.headers["Cache-Control"] = "no-store"
     token = request.session.get("bot_login")
     _gc_bot_logins()
     attempt = _bot_logins.get(token) if token else None
     if attempt is None:
-        request.session.pop("bot_login", None)
+        # A concurrent poll can already be issuing the authenticated cookie.
+        # A late response here must leave that cookie alone.
         return {"status": "expired"}
     if attempt.staff_id is None:
-        return {"status": "pending"}
+        return {"status": "pending", **attempt.link(token)}
     _bot_logins.pop(token, None)
     staff = await session.get(Staff, attempt.staff_id)
     if staff is None or not staff.is_active:
@@ -292,6 +302,13 @@ async def bot_login_poll(request: Request, session: AsyncSession = Depends(get_s
     await session.commit()
     await issue_session(request, session, staff)
     return {"status": "ok", "me": staff_json(staff)}
+
+
+@router.delete("/bot-login", status_code=204, dependencies=[Depends(csrf_guard)])
+async def bot_login_cancel(request: Request) -> None:
+    token = request.session.get("bot_login")
+    if token:
+        _bot_logins.pop(token, None)
 
 
 class DevLogin(BaseModel):

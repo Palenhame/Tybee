@@ -4,9 +4,15 @@ from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.models import RobokassaSettings, Staff
+from app.db.models import PaymentProviderConfig, RobokassaSettings, Staff
+from app.services.payments import (
+    PaymentConfigError,
+    ProviderRuntimeConfig,
+    load_provider_config,
+    save_provider_config,
+)
 from app.services.robokassa import HASH_ALGORITHMS, empty_robokassa_config
-from app.services.secret_box import SecretBoxError, decrypt_secret, encrypt_secret, key_configured
+from app.services.secret_box import SecretBoxError, key_configured
 from panel.audit import write_audit
 from panel.auth import csrf_guard, require_perm
 from panel.deps import get_session
@@ -16,21 +22,23 @@ router = APIRouter(prefix="/api/robokassa", tags=["robokassa"], dependencies=[De
 manage = require_perm(Perm.ROBOKASSA_MANAGE)
 
 
-def _response(row: RobokassaSettings | None) -> dict:
+def _response(cfg: ProviderRuntimeConfig, *, source: str) -> dict:
     defaults = empty_robokassa_config()
-    password1_set = bool(row.password1_enc) if row is not None else bool(defaults.password1)
-    password2_set = bool(row.password2_enc) if row is not None else bool(defaults.password2)
-    shop_id = row.shop_id if row is not None else defaults.shop_id
+    shop_id = str(cfg.public.get("shop_id", defaults.shop_id))
+    hash_algorithm = str(cfg.public.get("hash_algorithm", defaults.hash_algorithm))
+    is_test = bool(cfg.public.get("is_test", defaults.test))
+    password1_set = bool(cfg.secrets.get("password1", defaults.password1))
+    password2_set = bool(cfg.secrets.get("password2", defaults.password2))
     return {
         "shop_id": shop_id,
-        "hash_algorithm": row.hash_algorithm if row is not None else defaults.hash_algorithm,
-        "test": row.is_test if row is not None else defaults.test,
+        "hash_algorithm": hash_algorithm,
+        "test": is_test,
         "password1_set": password1_set,
         "password2_set": password2_set,
         "configured": bool(shop_id.strip() and password1_set and password2_set),
         "encryption_configured": key_configured(),
-        "source": "database" if row is not None else "unset",
-        "updated_at": row.updated_at.isoformat() if row is not None and row.updated_at else None,
+        "source": source,
+        "updated_at": cfg.updated_at.isoformat() if cfg.updated_at else None,
     }
 
 
@@ -38,7 +46,12 @@ def _response(row: RobokassaSettings | None) -> dict:
 async def get_robokassa_settings(
     _: Staff = Depends(manage), session: AsyncSession = Depends(get_session)
 ):
-    return _response(await session.get(RobokassaSettings, 1))
+    cfg = await load_provider_config(session, "robokassa")
+    has_row = (
+        await session.get(PaymentProviderConfig, "robokassa") is not None
+        or await session.get(RobokassaSettings, 1) is not None
+    )
+    return _response(cfg, source="database" if has_row else "unset")
 
 
 class SettingsBody(BaseModel):
@@ -67,38 +80,37 @@ async def set_robokassa_settings(
             "WEB_SESSION_SECRET не задан. Укажите одинаковый секрет для процессов bot и site.",
         )
 
-    row = await session.get(RobokassaSettings, 1, with_for_update=True)
-    defaults = empty_robokassa_config()
+    secrets_update: dict[str, str] = {}
+    if body.password1.strip():
+        secrets_update["password1"] = body.password1.strip()
+    if body.password2.strip():
+        secrets_update["password2"] = body.password2.strip()
+
     try:
-        if body.password1.strip():
-            password1 = body.password1.strip()
-        elif row is not None:
-            password1 = decrypt_secret(row.password1_enc) if row.password1_enc else ""
-        else:
-            password1 = defaults.password1
-        if body.password2.strip():
-            password2 = body.password2.strip()
-        elif row is not None:
-            password2 = decrypt_secret(row.password2_enc) if row.password2_enc else ""
-        else:
-            password2 = defaults.password2
+        await save_provider_config(
+            session,
+            "robokassa",
+            public_config={
+                "shop_id": shop_id,
+                "hash_algorithm": algorithm,
+                "is_test": body.test,
+            },
+            secrets_update=secrets_update,
+            actor_id=me.telegram_id,
+        )
     except SecretBoxError:
         raise HTTPException(
             409,
             "Сохранённые пароли нельзя расшифровать. Введите оба пароля заново.",
         ) from None
-    if not password1 or not password2:
+    except PaymentConfigError as exc:
+        raise HTTPException(422, str(exc)) from None
+
+    cfg = await load_provider_config(session, "robokassa")
+    if not cfg.secrets.get("password1") or not cfg.secrets.get("password2"):
+        await session.rollback()
         raise HTTPException(422, "Введите оба пароля Robokassa")
 
-    if row is None:
-        row = RobokassaSettings(id=1)
-        session.add(row)
-    row.shop_id = shop_id
-    row.password1_enc = encrypt_secret(password1)
-    row.password2_enc = encrypt_secret(password2)
-    row.hash_algorithm = algorithm
-    row.is_test = body.test
-    row.updated_by = me.telegram_id
     await write_audit(
         session,
         me,
@@ -107,5 +119,5 @@ async def set_robokassa_settings(
         {"shop_id": shop_id, "hash_algorithm": algorithm, "test": body.test},
     )
     await session.commit()
-    await session.refresh(row)
-    return _response(row)
+    cfg = await load_provider_config(session, "robokassa")
+    return _response(cfg, source="database")

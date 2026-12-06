@@ -2,11 +2,13 @@ from __future__ import annotations
 
 from datetime import datetime
 from enum import Enum
+from typing import Any
 
 from sqlalchemy import (
     JSON,
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     ForeignKey,
     Index,
@@ -128,6 +130,13 @@ class Order(Base):
     last_ping_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     # ТЗ-2 block C: Avito profile the invoice went through (Avito clients only).
     avito_profile_id: Mapped[int | None] = mapped_column(Integer, ForeignKey("avito_profiles.id"), nullable=True)
+    # Multi-provider payments.
+    payment_provider: Mapped[str | None] = mapped_column(String(24), nullable=True)
+    external_payment_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    payment_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payment_url_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    payment_approved_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    payment_proof_attachment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
     user: Mapped[User] = relationship(back_populates="orders")
 
@@ -228,8 +237,70 @@ class RobokassaPayment(Base):
     status: Mapped[str] = mapped_column(String(16), default="pending", index=True)
     # Cover the unban payment was started from (confirmation goes back there).
     cover_id: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    provider: Mapped[str] = mapped_column(String(24), default="robokassa", server_default="robokassa")
+    external_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    payment_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    payment_url_created_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    approved_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    proof_attachment_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     processed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
+
+
+class PaymentSettings(Base):
+    __tablename__ = "payment_settings"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=False, default=1)
+    active_provider: Mapped[str] = mapped_column(String(24), default="robokassa")
+    updated_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
+
+
+class TybeePayLink(Base):
+    __tablename__ = "tybee_pay_links"
+    __table_args__ = (
+        CheckConstraint("(order_id IS NULL) <> (unban_payment_id IS NULL)", name="ck_tybee_pay_link_target"),
+        Index("ix_tybee_pay_link_status_check", "status", "next_check_at"),
+        Index("uq_tybee_pay_order_attempt", "order_id", "attempt", unique=True),
+        Index("uq_tybee_pay_unban_attempt", "unban_payment_id", "attempt", unique=True),
+    )
+
+    code: Mapped[str] = mapped_column(String(32), primary_key=True)
+    order_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("orders.id"))
+    unban_payment_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("robokassa_payments.id"))
+    attempt: Mapped[int] = mapped_column(Integer, server_default="1")
+    url: Mapped[str] = mapped_column(Text)
+    amount_kop: Mapped[int] = mapped_column(BigInteger)
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    check_failures: Mapped[int] = mapped_column(Integer, server_default="0")
+    next_check_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class PaymentReference(Base):
+    __tablename__ = "payment_references"
+    __table_args__ = (
+        CheckConstraint("(order_id IS NULL) <> (unban_payment_id IS NULL)", name="ck_payment_reference_target"),
+    )
+
+    provider: Mapped[str] = mapped_column(String(24), primary_key=True)
+    external_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    order_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("orders.id"))
+    unban_payment_id: Mapped[int | None] = mapped_column(BigInteger, ForeignKey("robokassa_payments.id"))
+
+
+class PaymentProviderConfig(Base):
+    __tablename__ = "payment_provider_configs"
+
+    provider: Mapped[str] = mapped_column(String(24), primary_key=True)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=False)
+    public_config: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    secrets_enc: Mapped[str] = mapped_column(Text, default="")
+    updated_by: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )
 
 
 class Cover(Base):

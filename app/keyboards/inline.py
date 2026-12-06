@@ -65,18 +65,38 @@ def article_choice(cover_id: int) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def payment_actions(cover_id: int, payment_url: str) -> InlineKeyboardMarkup:
+def payment_actions(cover_id: int, payment_url: str, *, check_order_id: int | None = None) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text=cover_button(cover_id, "BTN_PAY_ONLINE"), url=payment_url)
+    if check_order_id is not None:
+        kb.button(text=cover_button(cover_id, "BTN_MANUAL_PAID"), callback_data=f"pay:tybee_check:{check_order_id}")
     kb.button(text=cover_button(cover_id, "BTN_MENU"), callback_data="menu:open")
     kb.adjust(1)
     return kb.as_markup()
 
 
-def payment_reminder(cover_id: int, payment_url: str | None) -> InlineKeyboardMarkup:
+def manual_payment_actions(cover_id: int, order_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=cover_button(cover_id, "BTN_MANUAL_PAID"), callback_data=f"pay:manual_sent:{order_id}")
+    kb.button(text=cover_button(cover_id, "BTN_MENU"), callback_data="menu:open")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def payment_reminder(cover_id: int, payment_url: str | None, *, check_order_id: int | None = None) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     if payment_url:
         kb.button(text=cover_button(cover_id, "BTN_PAY_ONLINE"), url=payment_url)
+    if check_order_id is not None:
+        kb.button(text=cover_button(cover_id, "BTN_MANUAL_PAID"), callback_data=f"pay:tybee_check:{check_order_id}")
+    kb.button(text="🗑 Удалить", callback_data="reminder:delete")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def manual_payment_reminder(cover_id: int, order_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=cover_button(cover_id, "BTN_MANUAL_PAID"), callback_data=f"pay:manual_sent:{order_id}")
     kb.button(text="🗑 Удалить", callback_data="reminder:delete")
     kb.adjust(1)
     return kb.as_markup()
@@ -110,9 +130,18 @@ def pay_fine(cover_id: int, fine: int) -> InlineKeyboardMarkup:
     return kb.as_markup()
 
 
-def pay_fine_url(cover_id: int, url: str, fine: int) -> InlineKeyboardMarkup:
+def pay_fine_url(cover_id: int, url: str, fine: int, *, check_payment_id: int | None = None) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     kb.button(text=cover_button(cover_id, "BTN_PAY_FINE", fine=fine), url=url)
+    if check_payment_id is not None:
+        kb.button(text=cover_button(cover_id, "BTN_MANUAL_PAID"), callback_data=f"unban:tybee_check:{check_payment_id}")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def manual_unban_actions(cover_id: int, payment_id: int) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=cover_button(cover_id, "BTN_MANUAL_PAID"), callback_data=f"unban:manual_sent:{payment_id}")
     return kb.as_markup()
 
 
