@@ -24,7 +24,7 @@ from app.services.payments.providers import (
     _header_ci,
     _http_session,
     _parse_int_range,
-    _parse_invoice_target_id,
+    _parse_invoice_target,
     _validate_optional_http_url,
 )
 
@@ -76,7 +76,6 @@ class LavaProvider(PaymentProvider):
         config: ProviderRuntimeConfig,
         http_session: aiohttp.ClientSession | None = None,
     ) -> PaymentInstruction:
-        del kind
         shop_id = str(config.public.get("shop_id") or "").strip()
         secret_key = str(config.secrets.get("secret_key") or "").strip()
         if not (shop_id and secret_key):
@@ -84,7 +83,7 @@ class LavaProvider(PaymentProvider):
 
         payload: dict[str, Any] = {
             "sum": float(amount),
-            "orderId": f"{invoice_id}-{uuid.uuid4().hex[:8]}",
+            "orderId": f"{invoice_id}-{kind}-{uuid.uuid4().hex[:8]}",
             "shopId": shop_id,
             "expire": int(config.public.get("expire_minutes") or 60),
             "comment": description[:255],
@@ -199,10 +198,12 @@ class LavaProvider(PaymentProvider):
             raise WebhookVerificationError("Invalid Lava payment amount") from exc
 
         raw_order_id = payload.get("order_id") or payload.get("orderId")
+        target_id, target_kind = _parse_invoice_target(raw_order_id)
         return WebhookEvent(
             provider=self.name,
             external_id=ext_id,
-            target_id=_parse_invoice_target_id(raw_order_id),
+            target_id=target_id,
+            target_kind=target_kind,
             amount=amount,
             status="succeeded",
             raw_order_id=str(raw_order_id) if raw_order_id is not None else None,

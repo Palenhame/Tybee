@@ -503,6 +503,8 @@ class PaymentsTestCase(unittest.IsolatedAsyncioTestCase):
                         status=OrderStatus.CANCELLED.value,
                         title="Cancelled order",
                         price=250,
+                        payment_provider="yookassa",
+                        external_payment_id="yk-pay-cancel",
                     )
                 )
                 await session.commit()
@@ -894,6 +896,8 @@ class PaymentsTestCase(unittest.IsolatedAsyncioTestCase):
             )
             async with self.factory() as session:
                 order = await session.get(Order, 150_000_000)
+                (await session.get(User, 1001)).is_banned = True
+                session.add(RobokassaPayment(id=order.id, user_id=1001, amount=100))
                 instr = await prepare_order_payment(session, order, http_session=create_http)
                 await session.commit()
 
@@ -904,7 +908,7 @@ class PaymentsTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(url, "https://api.enot.io/invoice/create")
             self.assertEqual(kwargs["headers"]["x-api-key"], "enot-api-key")
             sent_order_id = kwargs["json"]["order_id"]
-            self.assertTrue(sent_order_id.startswith("150000000-"))
+            self.assertTrue(sent_order_id.startswith("150000000-order-"))
 
             app = create_web_application()
             with patch("app.services.payments.webhooks.session_factory", self.factory):
@@ -926,6 +930,7 @@ class PaymentsTestCase(unittest.IsolatedAsyncioTestCase):
                         },
                     )
                     self.assertEqual(bad_sig.status, 403)
+                    self.assertEqual(await bad_sig.text(), "Payment webhook verification failed")
 
                     expired_resp = await client.post(
                         "/payments/enot/webhook",
@@ -949,6 +954,24 @@ class PaymentsTestCase(unittest.IsolatedAsyncioTestCase):
                         "order_id": sent_order_id,
                         "type": 1,
                     }
+                    for changes, status in (
+                        ({"order_id": sent_order_id.replace("-order-", "-unban-")}, 409),
+                        ({"order_id": sent_order_id.replace("150000000-", "150000001-")}, 409),
+                        ({"invoice_id": "unregistered-invoice"}, 404),
+                    ):
+                        mismatched = {**success_payload, **changes}
+                        response = await client.post(
+                            "/payments/enot/webhook",
+                            data=json.dumps(mismatched),
+                            headers={
+                                "Content-Type": "application/json",
+                                "x-api-sha256-signature": _sign_enot(mismatched, "enot-wh-secret"),
+                            },
+                        )
+                        self.assertEqual(response.status, status)
+                    async with self.factory() as session:
+                        self.assertEqual((await session.get(Order, 150_000_000)).status, "awaiting_payment")
+
                     ok_resp = await client.post(
                         "/payments/enot/webhook",
                         data=json.dumps(success_payload),
@@ -965,6 +988,8 @@ class PaymentsTestCase(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(order.status, OrderStatus.APPROVED.value)
                 self.assertEqual(order.paid_amount, 100)
                 self.assertEqual(order.payment_provider, "enot")
+                self.assertEqual((await session.get(RobokassaPayment, order.id)).status, "pending")
+                self.assertTrue((await session.get(User, 1001)).is_banned)
 
     async def test_lava_create_and_webhooks(self) -> None:
         with patch("app.services.secret_box.get_settings", return_value=_SECRET_SETTINGS):
@@ -988,6 +1013,8 @@ class PaymentsTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(url, "https://api.lava.ru/business/invoice/create")
             raw_sent = kwargs["data"]
             self.assertEqual(kwargs["headers"]["Signature"], _sign_lava(raw_sent, "lava-secret-key"))
+            sent_order_id = json.loads(raw_sent)["orderId"]
+            self.assertTrue(sent_order_id.startswith("150000000-order-"))
 
             app = create_web_application()
             with patch("app.services.payments.webhooks.session_factory", self.factory):
@@ -996,7 +1023,7 @@ class PaymentsTestCase(unittest.IsolatedAsyncioTestCase):
                         "invoice_id": "lava-inv-1",
                         "status": "success",
                         "amount": "100.00",
-                        "order_id": "150000000",
+                        "order_id": sent_order_id,
                     }
                     raw_wh = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
@@ -1561,11 +1588,17 @@ class PaymentsTestCase(unittest.IsolatedAsyncioTestCase):
                 activate=True,
             )
 
-            sig = hashlib.md5(b"100.00:150000000:p2").hexdigest().upper()
-            form = FormData()
+            async with self.factory() as session:
+                session.add(RobokassaPayment(id=150_000_000, user_id=1001, amount=100))
+                (await session.get(User, 1001)).is_banned = True
+                await session.commit()
+
+            sig = hashlib.md5(b"100.00:150000000:p2:Shp_kind=unban").hexdigest().upper()
+            form = FormData(default_to_multipart=True)
             form.add_field("OutSum", "100.00")
             form.add_field("InvId", "150000000")
             form.add_field("SignatureValue", sig)
+            form.add_field("Shp_kind", "unban")
 
             app = create_web_application()
             with patch("app.services.payments.webhooks.session_factory", self.factory):
@@ -1576,7 +1609,9 @@ class PaymentsTestCase(unittest.IsolatedAsyncioTestCase):
 
         async with self.factory() as session:
             order = await session.get(Order, 150_000_000)
-            self.assertEqual(order.status, OrderStatus.APPROVED.value)
+            self.assertEqual(order.status, OrderStatus.AWAITING_PAYMENT.value)
+            self.assertEqual((await session.get(RobokassaPayment, order.id)).status, "paid")
+            self.assertFalse((await session.get(User, 1001)).is_banned)
 
     async def test_manual_structured_fields_roundtrip(self) -> None:
         adapter = ManualProvider()

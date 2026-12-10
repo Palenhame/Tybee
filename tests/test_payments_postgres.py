@@ -11,10 +11,11 @@ from sqlalchemy import func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.db import base
-from app.db.models import Order, SupportInbox, TybeePayLink, User
+from app.db.models import Order, PaymentReference, RobokassaPayment, SupportInbox, TybeePayLink, User
 from app.services.payments.base import ProviderRuntimeConfig
 from app.services.payments.gateway import prepare_order_payment
 from app.services.payments.providers.tybee_pay import Paylink
+from app.services.payments.settlement import resolve_target_by_external_id
 from app.services.payments.tybee_pay import reconcile_due_tybee_links, settle_tybee_webhook
 
 
@@ -48,6 +49,23 @@ class PaymentsPostgresTestCase(unittest.IsolatedAsyncioTestCase):
                 url="https://tybee.ru/paylink/postgres-link",
             ))
             await session.commit()
+
+    async def test_external_invoice_resolves_only_when_all_references_agree(self) -> None:
+        invoice_id = 150_000_000
+        async with self.factory() as session:
+            order = await session.get(Order, invoice_id)
+            order.payment_provider = "enot"
+            order.external_payment_id = "provider-invoice"
+            session.add(PaymentReference(provider="enot", external_id="provider-invoice", order_id=invoice_id))
+            self.assertEqual(await resolve_target_by_external_id(session, "enot", "provider-invoice"), ("order", invoice_id))
+
+            order.external_payment_id = "replacement-invoice"
+            self.assertEqual(await resolve_target_by_external_id(session, "enot", "provider-invoice"), ("order", invoice_id))
+
+            session.add(RobokassaPayment(
+                id=invoice_id, user_id=1001, amount=100, provider="enot", external_id="provider-invoice",
+            ))
+            self.assertEqual(await resolve_target_by_external_id(session, "enot", "provider-invoice"), (None, None))
 
     async def test_concurrent_webhooks_can_settle_while_cancel_request_is_in_flight(self) -> None:
         request_started = asyncio.Event()

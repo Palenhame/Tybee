@@ -5,6 +5,7 @@ import hmac
 import logging
 import secrets
 from dataclasses import dataclass
+from typing import Literal
 from urllib.parse import urlencode
 
 from sqlalchemy import select
@@ -17,6 +18,7 @@ from app.services.secret_box import SecretBoxError, decrypt_secret
 logger = logging.getLogger(__name__)
 
 _PAYMENT_URL = "https://auth.robokassa.ru/Merchant/Index.aspx"
+TARGET_KIND_PARAM = "Shp_kind"
 HASH_ALGORITHMS = {
     "MD5": "md5",
     "SHA1": "sha1",
@@ -79,12 +81,17 @@ def _signature(value: str, config: RobokassaConfig) -> str:
     return hashlib.new(_hash_name(config), value.encode("utf-8")).hexdigest().upper()
 
 
+def _target_signature_suffix(kind: Literal["order", "unban"] | None) -> str:
+    return f":{TARGET_KIND_PARAM}={kind}" if kind is not None else ""
+
+
 def build_payment_link(
     invoice_id: int,
     amount: int | None,
     description: str,
     *,
     config: RobokassaConfig | None = None,
+    kind: Literal["order", "unban"] | None = None,
 ) -> str | None:
     config = config or empty_robokassa_config()
     if amount is None or amount <= 0 or not config.ready:
@@ -92,7 +99,7 @@ def build_payment_link(
     out_sum = f"{amount:.2f}"
     invoice = str(invoice_id)
     signature = _signature(
-        f"{config.shop_id}:{out_sum}:{invoice}:{config.password1}", config
+        f"{config.shop_id}:{out_sum}:{invoice}:{config.password1}{_target_signature_suffix(kind)}", config
     )
     query = {
         "MerchantLogin": config.shop_id,
@@ -102,6 +109,8 @@ def build_payment_link(
         "SignatureValue": signature,
         "Culture": "ru",
     }
+    if kind is not None:
+        query[TARGET_KIND_PARAM] = kind
     if config.test:
         query["IsTest"] = "1"
     return f"{_PAYMENT_URL}?{urlencode(query)}"
@@ -110,7 +119,7 @@ def build_payment_link(
 async def payment_link(session: AsyncSession, order: Order) -> str | None:
     config = await load_robokassa_config(session)
     return build_payment_link(
-        order.id, order.price, order.title or f"Заказ #{order.id}", config=config
+        order.id, order.price, order.title or f"Заказ #{order.id}", config=config, kind="order"
     )
 
 
@@ -120,8 +129,9 @@ def valid_result_signature(
     signature: str,
     *,
     config: RobokassaConfig,
+    kind: Literal["order", "unban"] | None = None,
 ) -> bool:
-    expected = _signature(f"{out_sum}:{inv_id}:{config.password2}", config)
+    expected = _signature(f"{out_sum}:{inv_id}:{config.password2}{_target_signature_suffix(kind)}", config)
     return hmac.compare_digest(expected, signature.upper())
 
 

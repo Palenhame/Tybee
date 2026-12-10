@@ -3,14 +3,16 @@ from __future__ import annotations
 from decimal import Decimal, InvalidOperation
 
 from aiohttp import web
-from sqlalchemy import select
 
 from app.db.base import session_factory
-from app.db.models import RobokassaPayment
 from app.services.payments.base import ProviderRuntimeConfig, WebhookVerificationError
 from app.services.payments.config import load_provider_config
 from app.services.payments.providers import get_provider
-from app.services.payments.settlement import finalize_order_payment, finalize_unban_payment
+from app.services.payments.settlement import (
+    finalize_order_payment,
+    finalize_unban_payment,
+    resolve_robokassa_target,
+)
 from app.services.robokassa import load_robokassa_config
 
 _DEFAULT_LOAD_ROBOKASSA_CONFIG = load_robokassa_config
@@ -94,10 +96,10 @@ async def process_robokassa_result(params: dict[str, str]) -> web.Response:
 
         target_id = event.target_id or order_id
         event_amount = event.amount or amount
-        is_unban = (
-            await session.scalar(select(RobokassaPayment.id).where(RobokassaPayment.id == target_id))
-            is not None
-        )
+        target_kind = await resolve_robokassa_target(session, event)
+        if target_kind is None:
+            return web.Response(status=404, text="Payment target not found")
+        is_unban = target_kind == "unban"
         if is_unban:
             result = await finalize_unban_payment(
                 session,

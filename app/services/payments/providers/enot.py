@@ -25,7 +25,7 @@ from app.services.payments.providers import (
     _header_ci,
     _http_session,
     _parse_int_range,
-    _parse_invoice_target_id,
+    _parse_invoice_target,
     _validate_optional_http_url,
 )
 
@@ -73,7 +73,6 @@ class EnotProvider(PaymentProvider):
         config: ProviderRuntimeConfig,
         http_session: aiohttp.ClientSession | None = None,
     ) -> PaymentInstruction:
-        del kind
         shop_id = str(config.public.get("shop_id") or "").strip()
         api_key = str(config.secrets.get("api_key") or "").strip()
         if not (shop_id and api_key):
@@ -81,7 +80,7 @@ class EnotProvider(PaymentProvider):
 
         payload: dict[str, Any] = {
             "amount": float(amount),
-            "order_id": f"{invoice_id}-{uuid.uuid4().hex[:8]}",
+            "order_id": f"{invoice_id}-{kind}-{uuid.uuid4().hex[:8]}",
             "currency": "RUB",
             "shop_id": shop_id,
             "comment": description[:255],
@@ -202,10 +201,12 @@ class EnotProvider(PaymentProvider):
             raise WebhookVerificationError("Invalid Enot.io payment amount") from exc
 
         raw_order_id = payload.get("order_id")
+        target_id, target_kind = _parse_invoice_target(raw_order_id)
         return WebhookEvent(
             provider=self.name,
             external_id=ext_id,
-            target_id=_parse_invoice_target_id(raw_order_id),
+            target_id=target_id,
+            target_kind=target_kind,
             amount=amount,
             status="succeeded",
             raw_order_id=str(raw_order_id) if raw_order_id is not None else None,

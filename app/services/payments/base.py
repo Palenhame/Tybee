@@ -20,6 +20,7 @@ PROVIDER_LABELS = {
     "tybee_pay": "Tybee Pay",
     "manual": "Ручная проверка",
 }
+PaymentTargetKind = Literal["order", "unban"]
 
 
 class PaymentConfigError(ValueError):
@@ -66,6 +67,7 @@ class WebhookEvent:
     amount: Decimal | None
     status: Literal["succeeded", "ignored"]
     raw_order_id: str | None = None
+    target_kind: PaymentTargetKind | None = None
 
 
 @dataclass(frozen=True)

@@ -90,6 +90,39 @@ class RobokassaTestCase(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(order.status, "awaiting_payment")
             self.assertIsNone(order.paid_at)
 
+    async def test_colliding_invoice_requires_a_signed_target_kind(self) -> None:
+        invoice_id = 150_000_000
+        async with self.factory() as session:
+            session.add(RobokassaPayment(id=invoice_id, user_id=1001, amount=100))
+            await session.commit()
+
+        payload = {
+            "OutSum": "100.00",
+            "InvId": str(invoice_id),
+            "SignatureValue": hashlib.md5(b"100.00:150000000:pass2").hexdigest(),
+        }
+        order_payload = {
+            **payload,
+            "Shp_kind": "order",
+            "SignatureValue": hashlib.md5(b"100.00:150000000:pass2:Shp_kind=order").hexdigest(),
+        }
+        with (
+            patch("app.robokassa_webhook.session_factory", self.factory),
+            patch("app.robokassa_webhook.load_robokassa_config", return_value=_config()),
+        ):
+            self.assertEqual((await process_robokassa_result(payload)).status, 404)
+            self.assertEqual((await process_robokassa_result({**order_payload, "Shp_kind": "unban"})).status, 403)
+            async with self.factory() as session:
+                self.assertEqual((await session.get(Order, invoice_id)).status, "awaiting_payment")
+            response = await process_robokassa_result(order_payload)
+            self.assertEqual(response.status, 200)
+            self.assertEqual(response.text, f"OK{invoice_id}")
+
+        async with self.factory() as session:
+            self.assertEqual((await session.get(Order, invoice_id)).status, "approved")
+            self.assertEqual((await session.get(RobokassaPayment, invoice_id)).status, "pending")
+            self.assertTrue((await session.get(User, 1001)).is_banned)
+
     async def test_unban_payment_locks_user_and_reuses_pending_invoice(self) -> None:
         async with self.factory() as session:
             user = await session.get(User, 1001)
@@ -159,8 +192,9 @@ class RobokassaTestCase(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(config.test)
         self.assertNotIn("db-pass1", stored.password1_enc)
         query = parse_qs(urlparse(link).query)
-        expected = hashlib.sha256(b"db-shop:100.00:150000000:db-pass1").hexdigest().upper()
+        expected = hashlib.sha256(b"db-shop:100.00:150000000:db-pass1:Shp_kind=order").hexdigest().upper()
         self.assertEqual(query["SignatureValue"], [expected])
+        self.assertEqual(query["Shp_kind"], ["order"])
         self.assertEqual(query["IsTest"], ["1"])
 
     async def test_admin_settings_hide_and_preserve_passwords(self) -> None:

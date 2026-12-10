@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 from datetime import datetime, timedelta, timezone
+from urllib.parse import parse_qs, urlsplit
 
 import aiohttp
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -10,13 +11,14 @@ from app.db.models import Order, OrderStatus, RobokassaPayment, User
 from app.services.payments.base import (
     PaymentInstruction,
     PaymentProviderError,
+    PaymentTargetKind,
     ProviderRuntimeConfig,
 )
 from app.services.payments.config import get_active_provider_name, load_provider_config
 from app.services.payments.providers import get_provider
 from app.services.payments.settlement import remember_payment_reference
 from app.services.payments.tybee_pay import prepare_tybee_pay
-from app.services.robokassa import create_unban_payment
+from app.services.robokassa import TARGET_KIND_PARAM, create_unban_payment
 
 logger = logging.getLogger(__name__)
 
@@ -35,6 +37,7 @@ def _is_cached_url_valid(
     cached_at: datetime | None,
     *,
     provider: str,
+    kind: PaymentTargetKind,
     cfg: ProviderRuntimeConfig,
 ) -> bool:
     if cached_provider != provider or not cached_url:
@@ -44,6 +47,8 @@ def _is_cached_url_valid(
     updated_utc = _as_utc(cfg.updated_at)
 
     if provider == "robokassa":
+        if parse_qs(urlsplit(cached_url).query).get(TARGET_KIND_PARAM) != [kind]:
+            return False
         if updated_utc is not None:
             return created_utc is not None and created_utc >= updated_utc
         return True
@@ -118,6 +123,7 @@ async def prepare_order_payment(
         order.payment_url,
         order.payment_url_created_at,
         provider=provider,
+        kind="order",
         cfg=cfg,
     ):
         return PaymentInstruction(
@@ -203,6 +209,7 @@ async def prepare_unban_payment(
         payment.payment_url,
         payment.payment_url_created_at,
         provider=provider,
+        kind="unban",
         cfg=cfg,
     ):
         return (

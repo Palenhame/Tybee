@@ -20,7 +20,7 @@ from app.services.payments.base import (
     WebhookEvent,
     WebhookVerificationError,
 )
-from app.services.payments.providers import _http_session, _parse_positive_int
+from app.services.payments.providers import _http_session, _parse_positive_int, _parse_target_kind
 
 _YOOKASSA_API_BASE = "https://api.yookassa.ru/v3"
 
@@ -212,14 +212,23 @@ class YooKassaProvider(PaymentProvider):
         except (KeyError, ValueError, InvalidOperation) as exc:
             raise WebhookVerificationError("Invalid YooKassa payment amount") from exc
 
+        remote_id = remote.get("id")
+        if remote_id is not None and remote_id != payment_id:
+            raise WebhookVerificationError("YooKassa payment ID mismatch")
+
         metadata = remote.get("metadata")
-        raw_order_id = metadata.get("order_id") if isinstance(metadata, dict) else None
+        metadata = metadata if isinstance(metadata, dict) else {}
+        raw_order_id = metadata.get("order_id")
         target_id = _parse_positive_int(raw_order_id)
+        target_kind = _parse_target_kind(metadata.get("kind"))
+        if (raw_order_id is not None or target_kind is not None) and target_id is None:
+            raise WebhookVerificationError("Invalid payment target ID")
 
         return WebhookEvent(
             provider=self.name,
-            external_id=str(remote.get("id") or payment_id),
+            external_id=payment_id,
             target_id=target_id,
+            target_kind=target_kind,
             amount=amount,
             status="succeeded",
             raw_order_id=str(raw_order_id) if raw_order_id is not None else None,

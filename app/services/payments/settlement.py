@@ -6,7 +6,7 @@ from decimal import Decimal
 from hashlib import sha256
 from typing import Literal
 
-from sqlalchemy import select
+from sqlalchemy import case, func, literal, select, union
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app import texts
@@ -20,7 +20,7 @@ from app.db.models import (
     SupportThread,
     User,
 )
-from app.services.payments.base import PROVIDER_LABELS
+from app.services.payments.base import PROVIDER_LABELS, PaymentTargetKind, WebhookEvent
 from app.services.support_transport import queue_support_message
 from app.support.common import DELIVERY
 
@@ -273,36 +273,44 @@ async def resolve_target_by_external_id(
     session: AsyncSession,
     provider: str,
     external_id: str,
-) -> tuple[Literal["order", "unban"] | None, int | None]:
-    """Resolve whether an external payment ID belongs to an order or an unban invoice."""
+) -> tuple[PaymentTargetKind | None, int | None]:
+    """Resolve a unique target across active and previous provider invoices."""
     if not external_id:
         return (None, None)
 
-    order_id = await session.scalar(
-        select(Order.id)
-        .where(
+    targets = union(
+        select(literal("order").label("kind"), Order.id.label("id")).where(
             Order.payment_provider == provider,
             Order.external_payment_id == external_id,
-        )
-        .limit(1)
-    )
-    if order_id is not None:
-        return ("order", int(order_id))
-
-    unban_id = await session.scalar(
-        select(RobokassaPayment.id)
-        .where(
+        ),
+        select(literal("unban"), RobokassaPayment.id).where(
             RobokassaPayment.provider == provider,
             RobokassaPayment.external_id == external_id,
-        )
-        .limit(1)
-    )
-    if unban_id is not None:
-        return ("unban", int(unban_id))
+        ),
+        select(
+            case((PaymentReference.order_id.is_not(None), "order"), else_="unban"),
+            func.coalesce(PaymentReference.order_id, PaymentReference.unban_payment_id),
+        ).where(PaymentReference.provider == provider, PaymentReference.external_id == external_id),
+    ).subquery()
+    matches = (await session.execute(select(targets).limit(2))).all()
+    if len(matches) == 1:
+        kind, target_id = matches[0]
+        return kind, target_id
+    return None, None
 
-    reference = await session.get(PaymentReference, (provider, external_id))
-    if reference is not None:
-        if reference.order_id is not None:
-            return ("order", reference.order_id)
-        return ("unban", reference.unban_payment_id)
-    return (None, None)
+
+async def resolve_robokassa_target(
+    session: AsyncSession, event: WebhookEvent,
+) -> PaymentTargetKind | None:
+    if event.target_kind is not None:
+        return event.target_kind
+
+    # Legacy links signed only InvId. Accept them when it identifies a single record.
+    candidates = select(
+        select(Order.id).where(Order.id == event.target_id).exists(),
+        select(RobokassaPayment.id).where(RobokassaPayment.id == event.target_id).exists(),
+    )
+    order_exists, unban_exists = (await session.execute(candidates)).one()
+    if order_exists == unban_exists:
+        return None
+    return "order" if order_exists else "unban"

@@ -15,9 +15,10 @@ from app.services.payments.base import (
     WebhookEvent,
     WebhookVerificationError,
 )
-from app.services.payments.providers import _parse_bool
+from app.services.payments.providers import _parse_bool, _parse_target_kind
 from app.services.robokassa import (
     HASH_ALGORITHMS,
+    TARGET_KIND_PARAM,
     RobokassaConfig,
     build_payment_link,
     valid_result_signature,
@@ -75,9 +76,9 @@ class RobokassaProvider(PaymentProvider):
         config: ProviderRuntimeConfig,
         http_session: aiohttp.ClientSession | None = None,
     ) -> PaymentInstruction:
-        del kind, http_session
+        del http_session
         rk_cfg = _to_robokassa_config(config.public, config.secrets)
-        url = build_payment_link(invoice_id, amount, description, config=rk_cfg)
+        url = build_payment_link(invoice_id, amount, description, config=rk_cfg, kind=kind)
         if not url:
             raise PaymentProviderError("Failed to build Robokassa payment link")
         return PaymentInstruction(
@@ -117,13 +118,17 @@ class RobokassaProvider(PaymentProvider):
             raise WebhookVerificationError("Invalid Robokassa payment parameters") from exc
 
         rk_cfg = _to_robokassa_config(config.public, config.secrets)
-        if not rk_cfg.ready or not valid_result_signature(out_sum, inv_id_raw, signature, config=rk_cfg):
+        target_kind = _parse_target_kind(params.get(TARGET_KIND_PARAM))
+        if not rk_cfg.ready or not valid_result_signature(
+            out_sum, inv_id_raw, signature, config=rk_cfg, kind=target_kind,
+        ):
             raise WebhookVerificationError("Invalid Robokassa signature")
 
         return WebhookEvent(
             provider=self.name,
             external_id=None,
             target_id=inv_id,
+            target_kind=target_kind,
             amount=amount,
             status="succeeded",
             raw_order_id=inv_id_raw,

@@ -3,10 +3,8 @@ from __future__ import annotations
 import logging
 
 from aiohttp import web
-from sqlalchemy import select
 
 from app.db.base import session_factory
-from app.db.models import Order, RobokassaPayment
 from app.robokassa_webhook import _payment_page
 from app.services.payments.base import (
     PROVIDER_NAMES,
@@ -18,6 +16,7 @@ from app.services.payments.providers import get_provider
 from app.services.payments.settlement import (
     finalize_order_payment,
     finalize_unban_payment,
+    resolve_robokassa_target,
     resolve_target_by_external_id,
 )
 from app.services.payments.tybee_pay import settle_tybee_webhook
@@ -82,7 +81,7 @@ async def handle_provider_webhook(request: web.Request) -> web.Response:
         )
     except WebhookVerificationError as exc:
         logger.warning("Rejected %s webhook from %s: %s", provider, client_ip, exc)
-        return web.Response(status=403, text=str(exc))
+        return web.Response(status=403, text="Payment webhook verification failed")
     except PaymentProviderError as exc:
         logger.warning("Provider error verifying %s webhook: %s", provider, exc)
         return web.Response(status=502, text="Payment provider verification failed")
@@ -105,17 +104,20 @@ async def handle_provider_webhook(request: web.Request) -> web.Response:
             await session.commit()
             return web.json_response({"ok": True})
 
-        target_kind: str | None = None
-        target_id = event.target_id
-        if target_id is not None:
-            if await session.scalar(select(RobokassaPayment.id).where(RobokassaPayment.id == target_id)) is not None:
-                target_kind = "unban"
-            elif await session.scalar(select(Order.id).where(Order.id == target_id)) is not None:
-                target_kind = "order"
-        elif event.external_id:
+        if provider == "robokassa":
+            target_id = event.target_id
+            target_kind = await resolve_robokassa_target(session, event)
+        else:
+            if not event.external_id:
+                return web.Response(status=400, text="Missing provider payment ID")
             target_kind, target_id = await resolve_target_by_external_id(
                 session, provider, event.external_id
             )
+            if target_kind is not None and (
+                (event.target_kind is not None and event.target_kind != target_kind)
+                or (event.target_id is not None and event.target_id != target_id)
+            ):
+                return web.Response(status=409, text="Payment target mismatch")
 
         if target_kind is None or target_id is None:
             return web.Response(status=404, text="Payment target not found")

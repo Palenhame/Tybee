@@ -6,7 +6,12 @@ from typing import Any
 
 import aiohttp
 
-from app.services.payments.base import PaymentConfigError, PaymentProvider
+from app.services.payments.base import (
+    PaymentConfigError,
+    PaymentProvider,
+    PaymentTargetKind,
+    WebhookVerificationError,
+)
 
 _DEFAULT_HTTP_TIMEOUT = aiohttp.ClientTimeout(total=15)
 
@@ -78,13 +83,26 @@ def _parse_positive_int(value: Any) -> int | None:
     return parsed if parsed > 0 else None
 
 
-def _parse_invoice_target_id(value: Any) -> int | None:
+def _parse_target_kind(value: Any) -> PaymentTargetKind | None:
+    if value is None:
+        return None
+    if value == "order":
+        return "order"
+    if value == "unban":
+        return "unban"
+    raise WebhookVerificationError("Invalid payment target kind")
+
+
+def _parse_invoice_target(value: Any) -> tuple[int | None, PaymentTargetKind | None]:
     if value is None or isinstance(value, bool):
-        return None
-    raw = str(value).strip()
-    if not raw:
-        return None
-    return _parse_positive_int(raw.split("-", 1)[0])
+        return None, None
+    parts = str(value).strip().split("-", 2)
+    target_id = _parse_positive_int(parts[0])
+    # Older providers' invoices have just the numeric ID or ID plus a random suffix.
+    kind = _parse_target_kind(parts[1]) if len(parts) == 3 else None
+    if kind is not None and target_id is None:
+        raise WebhookVerificationError("Invalid payment target ID")
+    return target_id, kind
 
 
 from app.services.payments.providers.enot import EnotProvider
